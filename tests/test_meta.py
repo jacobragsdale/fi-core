@@ -20,6 +20,15 @@ def test_shorthands_expand() -> None:
     assert meta.sla == Sla(deadline=time(7, 30), timezone="America/New_York")
 
 
+def test_shorthands_work_directly_in_python_and_typecheck() -> None:
+    direct = Meta(owner=Owner(team="Contoso Quant", primary="alice", email="quant@contoso.com"), runbook="Risk sees yesterday's valuations.", sla="07:30", schedule="0 6 * * 1-5")
+    assert direct.owner.email == ("quant@contoso.com",)
+    assert direct.tier == "standard"
+    assert direct.runbook == Runbook(impact="Risk sees yesterday's valuations.")
+    assert direct.sla == Sla(deadline=time(7, 30))
+    assert Schedule(name="morning", cron="30 6 * * 1-5", sla="07:00").sla == Sla(deadline=time(7, 0))
+
+
 @pytest.mark.parametrize(
     ("fields", "error"),
     [

@@ -12,9 +12,9 @@ A framework derives the assets a job produces from its outputs and passes them t
 `to_meta_spec`: this module knows no outputs."""
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import time
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 from fi_job_contract.assets import AssetRef, parse_declared_asset
 from fi_job_contract.manifest import ComputeProfile, Partitioning
@@ -38,6 +38,10 @@ class Owner(_Model):
     slack: str | None = None
     email: Annotated[tuple[str, ...], BeforeValidator(_one_or_many)] = ()
     """One address or several; a single string is one."""
+
+    if TYPE_CHECKING:
+
+        def __init__(self, *, team: str, primary: str, backup: str | None = None, slack: str | None = None, email: str | Sequence[str] = ()) -> None: ...
 
     @model_validator(mode="after")
     def _valid(self) -> Owner:
@@ -114,6 +118,22 @@ class Schedule(_Model):
     timeout_minutes: Annotated[int, Field(gt=0)] | None = None
     compute_profile: ComputeProfile | None = None
 
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            *,
+            name: str,
+            cron: str | None = None,
+            consumes: Sequence[str] = (),
+            params: str = "params/default.json",
+            portfolios: Sequence[str] = (),
+            description: str = "",
+            sla: Sla | str | None = None,
+            timeout_minutes: int | None = None,
+            compute_profile: ComputeProfile | None = None,
+        ) -> None: ...
+
     @field_validator("cron")
     @classmethod
     def _five_fields(cls, value: str | None) -> str | None:
@@ -156,6 +176,26 @@ class Meta(_Model):
     partitioning: Partitioning | None = None
     """None: the framework infers it."""
     blast_radius: tuple[str, ...] = ()
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            *,
+            owner: Owner,
+            runbook: Runbook | str,
+            tier: Tier = "standard",
+            sla: Sla | str | None = None,
+            consumes: Sequence[str] = (),
+            produces: Sequence[str] = (),
+            schedule: str | None = None,
+            schedules: Sequence[Schedule] = (),
+            retry_safe: bool | None = None,
+            compute_profile: ComputeProfile | None = None,
+            timeout_minutes: int | None = None,
+            partitioning: Partitioning | None = None,
+            blast_radius: Sequence[str] = (),
+        ) -> None: ...
 
     @field_validator("schedule")
     @classmethod

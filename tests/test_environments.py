@@ -11,6 +11,8 @@ import pytest
 
 from fi_core.data import Row, ShadowRoute
 from fi_core.data.loader import Policy
+from fi_core.drivers.mssql import MssqlDatabase
+from fi_core.drivers.oracle import OracleDatabase
 from fi_core.environments import Environment, NoopDestination, open_destination, open_source, open_sources, read, resolve_environment_selector
 from fi_core.files import FileSource, ParquetDestination
 from fi_core.http import HttpSource
@@ -366,3 +368,51 @@ def test_a_destination_is_looked_up_by_name() -> None:
         open_destination(env, "orders")
     with pytest.raises(ValueError, match="is not a destination"):
         open_destination(env, "x")
+
+
+def test_read_accepts_parquet_table_and_noop_and_dispatches_sql_drivers(tmp_path: Path) -> None:
+    file = tmp_path / "environments.toml"
+    file.write_text(
+        """
+[environments.dev]
+snapshot_root = "snapshots"
+
+[environments.dev.sources.warehouse]
+kind = "mssql"
+server = "sql.contoso.com"
+database = "warehouse"
+user = "${WH_RO_USER}"
+password = "${WH_RO_PWD}"
+
+[environments.dev.sources.warehouse.write]
+user = "${WH_RW_USER}"
+password = "${WH_RW_PWD}"
+
+[environments.dev.sources.ledger]
+kind = "oracle"
+dsn = "oracle.contoso.com:1521/LEDGER"
+user = "${ORA_RO_USER}"
+password = "${ORA_RO_PWD}"
+
+[environments.dev.destinations.local_db]
+kind = "parquet-table"
+root = "local_tables"
+
+[environments.dev.destinations.desk_email]
+kind = "noop"
+""",
+        encoding="utf-8",
+    )
+    env = read(file, "dev")
+    ro_env = {"WH_RO_USER": "ro", "WH_RO_PWD": "ro_pw", "ORA_RO_USER": "ora", "ORA_RO_PWD": "ora_pw"}
+    with open_sources(env, environ=ro_env) as sources:
+        assert isinstance(sources["warehouse"], MssqlDatabase)
+        assert isinstance(sources["ledger"], OracleDatabase)
+    with pytest.raises(LookupError, match=r"WH_RW_USER.*WH_RW_PWD"):
+        open_destination(env, "warehouse", environ=ro_env)
+    with open_destination(env, "warehouse", environ={**ro_env, "WH_RW_USER": "rw", "WH_RW_PWD": "rw_pw"}) as dest:
+        assert isinstance(dest, MssqlDatabase)
+    with open_destination(env, "local_db") as local_dest:
+        assert isinstance(local_dest, ParquetDestination)
+    with open_destination(env, "desk_email") as noop_dest:
+        assert noop_dest == NoopDestination("desk_email")
