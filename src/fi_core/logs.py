@@ -13,7 +13,8 @@ lines over 16KB. To time a block, use `timed`.
 
 A run binds its id first, with `bind(run_id=...)`, process-wide, so every thread's records carry it; a block adds its
 own fields with `fields(...)`, in its own thread or task alone (a context variable), as while one portfolio is
-decided. Exceptions need nothing: a framework logs them once, with their notes, root cause and where they surfaced."""
+decided. Exceptions need nothing: a framework logs what ended a run once, with `failure`, as one line for an outcome
+and with its traceback for a bug; a JSON record carries the notes, root cause and where it surfaced."""
 
 import logging
 import sys
@@ -28,6 +29,7 @@ from typing import Literal, override
 
 import numpy as np
 import pandas as pd
+from fi_job_contract.exit_codes import EXIT_ERROR
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -155,15 +157,27 @@ class JsonFormatter(logging.Formatter):
 
 
 class TextFormatter(logging.Formatter):
-    """For a person at a terminal: the message, its fields as JSON, then the traceback as Python prints it."""
+    """For a person at a terminal: `HH:MM:SS LEVEL message key=value ...`, then the traceback as Python prints it. The
+    fields are the record's own and its block's (`fields`); those `bind` adds, as the run id, are the same on every
+    line, so they are left out, as is the logger's name."""
 
     def __init__(self) -> None:
-        super().__init__("%(asctime)s %(levelname)s %(name)s: %(message)s")
+        super().__init__("%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
 
     @override
     def formatMessage(self, record: logging.LogRecord) -> str:
-        extras = _extras(record)
-        return super().formatMessage(record) + (f" {to_json(extras)}" if extras else "")
+        pairs = (_fields.get({}) | _own(record)).items()
+        return super().formatMessage(record) + "".join(f" {key}={_text(value)}" for key, value in pairs)
+
+
+def failure(logger: logging.Logger, message: str, error: BaseException) -> None:
+    """Log what ended a run, once. An error with its own exit code (not ready, unavailable, invalid data, a partial
+    publish) is an outcome a scheduler acts on: one WARNING line, `message: error`, with its notes. Anything else is a
+    bug: ERROR, with its traceback."""
+    if getattr(error, "exit_code", EXIT_ERROR) != EXIT_ERROR:
+        logger.warning("; ".join([f"{message}: {error}", *getattr(error, "__notes__", [])]), stacklevel=2)
+    else:
+        logger.error(message, exc_info=error, stacklevel=2)
 
 
 def describe(error: BaseException) -> dict[str, object]:
@@ -189,7 +203,17 @@ def to_json(value: object) -> str:
 
 
 def _extras(record: logging.LogRecord) -> dict[str, object]:
-    return _bound | _fields.get({}) | {key: value for key, value in vars(record).items() if key not in _STANDARD}
+    return _bound | _fields.get({}) | _own(record)
+
+
+def _own(record: logging.LogRecord) -> dict[str, object]:
+    """The fields a record was logged with, in `extra`."""
+    return {key: value for key, value in vars(record).items() if key not in _STANDARD}
+
+
+def _text(value: object) -> str:
+    """A field's value on a text line: a word as itself, anything else as JSON, so a space never splits it."""
+    return value if isinstance(value, str) and value and not any(c.isspace() or c in '="' for c in value) else to_json(value)
 
 
 def _fallback(value: object) -> object:
