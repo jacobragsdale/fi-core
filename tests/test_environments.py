@@ -7,7 +7,6 @@ import textwrap
 from contextlib import chdir
 from pathlib import Path
 
-import httpcore
 import httpx
 import pyarrow as pa
 import pytest
@@ -86,8 +85,9 @@ def connection_retries(client: httpx.Client) -> int:
     transport = client._transport  # noqa: SLF001 -- what the client was built with
     assert isinstance(transport, httpx.HTTPTransport)
     pool = transport._pool  # noqa: SLF001 -- httpcore's pool, which holds the setting
-    assert isinstance(pool, httpcore.ConnectionPool)
-    return pool._retries  # noqa: SLF001
+    retries = getattr(pool, "_retries")  # noqa: B009 -- private attribute on httpcore.ConnectionPool
+    assert isinstance(retries, int)
+    return retries
 
 
 # Reading
