@@ -1,0 +1,144 @@
+"""Logging, the deployment manifest's variables, and the import check."""
+
+import json
+import logging
+from collections.abc import Generator
+from pathlib import Path
+
+import pytest
+from fi_job_contract.manifest import RepoManifest, load_manifest
+
+from fi_core import logs
+from fi_core.errors import ContractError, InvalidData
+from fi_core.manifest import extract_required_vars, repo_name, repo_root, write_manifest
+from fi_core.testing import check_imports
+
+
+@pytest.fixture
+def root_handlers() -> Generator[None]:
+    """`setup` replaces the root logger's handlers: put back pytest's."""
+    root = logging.getLogger()
+    handlers, level = list(root.handlers), root.level
+    yield
+    root.handlers[:] = handlers
+    root.setLevel(level)
+
+
+def record(message: str, **extra: object) -> logging.LogRecord:
+    entry = logging.LogRecord("fi_core.test", logging.INFO, __file__, 1, message, None, None)
+    vars(entry).update(extra)
+    return entry
+
+
+@pytest.mark.usefixtures("root_handlers")
+def test_setup_reads_its_prefix_and_includes_fi_core_and_the_packages(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CONTOSO_LOG_LEVEL", "DEBUG")
+    monkeypatch.setenv("CONTOSO_LOG_FORMAT", "json")
+
+    logs.setup(env_prefix="CONTOSO_LOG_", packages=("contoso_models",))
+
+    assert logs.included()[0] == "fi_core"
+    assert "contoso_models" in logs.included()
+    assert logging.getLogger("contoso_models").level == logging.DEBUG
+    assert isinstance(logging.getLogger().handlers[0].formatter, logs.JsonFormatter)
+
+
+@pytest.mark.usefixtures("root_handlers")
+def test_bad_settings_raise_after_configuring_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CONTOSO_LOG_LEVEL", "LOUD")
+
+    with pytest.raises(ValueError, match="level"):
+        logs.setup(env_prefix="CONTOSO_LOG_", default_format="text")
+
+    assert isinstance(logging.getLogger().handlers[0].formatter, logs.TextFormatter)
+
+
+def test_a_json_record_carries_bound_fields_its_extras_and_its_error() -> None:
+    logs.bind(run_id="r1")
+    try:
+        msg = "bad prices"
+        raise InvalidData(msg)  # noqa: TRY301 -- the error the record describes
+    except InvalidData as error:
+        error.add_note("while loading prices")
+        failed = record("load failed", dataset="prices")
+        failed.exc_info = (type(error), error, error.__traceback__)
+    with logs.fields(portfolio="P1"):
+        entry = json.loads(logs.JsonFormatter().format(failed))
+
+    assert entry["run_id"] == "r1"
+    assert entry["portfolio"] == "P1"
+    assert entry["dataset"] == "prices"
+    assert entry["error"] == "fi_core.errors.InvalidData: bad prices"
+    assert entry["notes"] == ["while loading prices"]
+    assert "Traceback" in entry["traceback"]
+
+
+def test_text_appends_extras_as_json() -> None:
+    line = logs.TextFormatter().format(record("loaded", rows=3))
+
+    assert line.split(" fi_core.test: ")[1].startswith("loaded {")
+    assert json.loads(line.split("loaded ", 1)[1])["rows"] == 3
+
+
+def test_timed_logs_once_the_block_ends_with_what_it_adds(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="fi_core.test")
+    with logs.timed(logging.getLogger("fi_core.test"), "loaded", dataset="prices") as logged:
+        logged["rows"] = 3
+
+    assert caplog.records[-1].getMessage() == "loaded"
+    assert vars(caplog.records[-1])["rows"] == 3
+    assert "ms" in vars(caplog.records[-1])
+
+
+def test_brief_shortens_a_long_list_only() -> None:
+    assert logs.brief({"ids": ["A", "B", "C", "D"], "few": ("A",), "day": "2026-11-05"}) == {"ids": "4 ids: A, B, C, ...", "few": ("A",), "day": "2026-11-05"}
+
+
+SOURCES = {
+    "warehouse": {"kind": "mssql", "host": "${CONTOSO_DB_HOST}", "password": "${CONTOSO_DB_PWD}", "write": {"password": "${CONTOSO_DB_WRITE_PWD}"}},
+    "unused": {"kind": "mssql", "host": "${UNUSED_HOST}"},
+}
+
+
+@pytest.mark.parametrize(
+    ("read_only", "secrets"), [(True, ["CONTOSO_DB_PWD", "CONTOSO_LAKE_KEY"]), (False, ["CONTOSO_DB_PWD", "CONTOSO_DB_WRITE_PWD", "CONTOSO_LAKE_KEY"])], ids=["read-only", "writes"]
+)
+def test_required_vars_are_those_of_what_the_run_uses(*, read_only: bool, secrets: list[str]) -> None:
+    plain, found = extract_required_vars(
+        ["warehouse"],
+        ["lake"],
+        env_sources=SOURCES,
+        env_destinations={"lake": {"kind": "parquet", "root": "abfs://lake@contoso.dfs.core.windows.net/x", "key": "${CONTOSO_LAKE_KEY}"}},
+        env_snapshot_root="${CONTOSO_SNAPSHOTS}",
+        read_only_sources=read_only,
+        snapshot_root_var="CONTOSO_SNAPSHOT_ROOT",
+    )
+
+    assert plain == ["CONTOSO_DB_HOST", "CONTOSO_SNAPSHOTS", "CONTOSO_SNAPSHOT_ROOT", "FI_ENVIRONMENT", "FI_ENVIRONMENTS"]
+    assert found == secrets
+
+
+def test_a_manifest_is_written_whole_and_reads_back(tmp_path: Path) -> None:
+    manifest = RepoManifest(framework="contoso-framework", framework_version="0.1.0", repo="contoso-models", jobs=())
+
+    write_manifest(tmp_path / "out" / "manifest.json", manifest)
+
+    assert load_manifest((tmp_path / "out" / "manifest.json").read_text()) == manifest
+    assert [path.name for path in (tmp_path / "out").iterdir()] == ["manifest.json"]
+
+
+def test_the_repo_is_the_nearest_folder_with_a_pyproject(tmp_path: Path) -> None:
+    (repo := tmp_path / "contoso-models").mkdir()
+    (repo / "pyproject.toml").write_text("")
+    (deep := repo / "src" / "models").mkdir(parents=True)
+
+    assert repo_root(deep) == repo
+    assert repo_name(deep) == "contoso-models"
+    assert repo_root(tmp_path) == tmp_path
+
+
+def test_check_imports_names_the_chain_to_a_forbidden_module() -> None:
+    check_imports("fi_core.data.row", ["fi_core.storage", "httpx", "oracledb"])
+
+    with pytest.raises(ContractError, match=r"fi_core.data.loader -> fi_core.data.layers -> fi_core.storage"):
+        check_imports("fi_core.data.loader", ["fi_core.storage"])

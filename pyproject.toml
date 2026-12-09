@@ -1,0 +1,189 @@
+[project]
+name = "fi-core"
+version = "0.1.0"
+description = "Shared data engine and runtime for trellis and job-framework: typed rows, datasets, loading, storage, files and logs"
+readme = "README.md"
+authors = [{ name = "Jacob Ragsdale", email = "jacobragsdale@pm.me" }]
+license = "MIT"
+requires-python = ">=3.14"
+dependencies = [
+    "fi-job-contract>=0.3.1",
+    "httpx>=0.29.0",
+    "numpy>=2.5.4",
+    "pandas>=3.1.2",
+    "pyarrow>=26.0.1",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.2",
+    "python-dotenv>=1.2.1",
+    "tzdata>=2025.2; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+mssql = ["mssql-python>=1.19.0"]
+oracle = ["oracledb>=26.2.0"]
+excel = ["openpyxl>=3.1.5"]
+testing = ["grimp>=3.19"]
+all = ["fi-core[mssql,oracle,excel,testing]"]
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "fi_core"
+
+[tool.uv.sources]
+# PORT: replace this path source with the internal package index (or GitHub tag v0.3.1) once published.
+fi-job-contract = { path = "../fi-job-contract", editable = true }
+
+[dependency-groups]
+dev = [
+    "import-linter>=2.17",
+    "pandas-stubs>=3.0.5.260914",
+    "pre-commit>=4.7.0",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "pytest-randomly>=5.0.0",
+    "ruff==0.17.6",
+    "ty==1.3.0",
+]
+
+[tool.ruff]
+line-length = 200
+required-version = ">=0.17.6"
+force-exclude = true
+show-fixes = true
+unsafe-fixes = false
+
+[tool.ruff.lint]
+select = ["ALL"]  # Every stable rule; preview rules stay off. Upgrades are deliberate because the version is pinned.
+ignore = [
+    # Each entry is a rule that cannot be fixed, only turned off. Fix everything else.
+    "COM812",  # Conflicts with the formatter; Ruff's docs say to disable it alongside ruff format.
+    "ISC001",  # Conflicts with the formatter; Ruff's docs say to disable it alongside ruff format.
+    "S603",  # Flags every subprocess call; there is no fix, only review. Pass argv lists, never shell=True (S602).
+    "TC001",  # Moving imports under TYPE_CHECKING breaks code that reads annotations at runtime (Pydantic, FastAPI).
+    "TC002",  # Moving imports under TYPE_CHECKING breaks code that reads annotations at runtime (Pydantic, FastAPI).
+    "TC003",  # Moving imports under TYPE_CHECKING breaks code that reads annotations at runtime (Pydantic, FastAPI).
+    "CPY001",  # A copyright header is a legal decision per repository, not a lint fix.
+    "D",  # Agents read this code. A required docstring gets written to satisfy the rule; write one only where it says what code and types cannot.
+    "PLR0913",  # Keyword-only arguments are clearer than a parameter object.
+]
+
+[tool.ruff.lint.per-file-ignores]
+# pytest's assert is its API, and a test compares against literal expected values.
+"**/tests/**" = ["S101", "PLR2004", "INP001", "TID251"]
+# The I/O modules are the only ones that may touch the filesystem layer of pyarrow.
+"src/fi_core/storage.py" = ["TID251"]
+"src/fi_core/files.py" = ["TID251"]
+"src/fi_core/data/layers.py" = ["TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+# import-linter cannot see below `pyarrow` (grimp folds external packages to their top-level name), and
+# `pyarrow.parquet` imports `pyarrow.fs`, so ruff keeps both out of the pure modules.
+"pyarrow.fs".msg = "I/O: only fi_core.storage, fi_core.files and fi_core.data.layers touch pyarrow.fs"
+"pyarrow.parquet".msg = "I/O: only fi_core.storage, fi_core.files and fi_core.data.layers touch pyarrow.parquet (it imports pyarrow.fs)"
+
+[tool.ruff.lint.isort]
+split-on-trailing-comma = false  # Do not preserve comma-forced import line breaks.
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.format]
+docstring-code-format = true
+skip-magic-trailing-comma = true  # Collapse comma-forced multiline constructs when they fit.
+
+[tool.ty.rules]
+all = "error"  # Every rule is an error, including those ty leaves off by default. Opt out one rule at a time, with a reason.
+
+[tool.ty.analysis]
+respect-type-ignore-comments = false  # Require a specific `# ty: ignore[rule]` suppression.
+strict-generic-narrowing = true  # isinstance on a generic narrows to its top materialization, e.g. list[object].
+strict-equality-semantics = true  # Do not narrow from ==, in, or match value patterns; a subclass can compare equal.
+
+[tool.ty.terminal]
+error-on-warning = true
+
+[tool.importlinter]
+root_package = "fi_core"
+include_external_packages = true  # so a contract can forbid a database driver or an HTTP client
+exclude_type_checking_imports = true
+
+[[tool.importlinter.contracts]]
+name = "Pure modules never import I/O: model and job code import them freely"
+type = "forbidden"
+source_modules = [
+    "fi_core.errors",
+    "fi_core.meta",
+    "fi_core.diff",
+    "fi_core._arrow",
+    "fi_core.data.schema",
+    "fi_core.data.row",
+    "fi_core.data.source",
+    "fi_core.data.graph",
+    "fi_core.data.dataset",
+    "fi_core.data.shadow",
+    "fi_core.data.table",
+]
+# PORT: add "fi_core.http" and "fi_core.environments" here once they exist (import-linter refuses a missing module).
+forbidden_modules = [
+    "fi_core.data.loader",
+    "fi_core.data.layers",
+    "fi_core.storage",
+    "fi_core.files",
+    "fi_core.drivers",
+    "fi_core.logs",
+    "fi_core.manifest",
+    "fi_core.testing",
+    "mssql_python",
+    "oracledb",
+    "httpx",
+    "openpyxl",
+]
+
+[[tool.importlinter.contracts]]
+name = "The package roots export pure names only: importing fi_core or fi_core.data opens no I/O module"
+type = "forbidden"
+as_packages = false  # the roots themselves, not the I/O modules they contain
+source_modules = ["fi_core", "fi_core.data"]
+# PORT: add "fi_core.http" and "fi_core.environments" here once they exist (import-linter refuses a missing module).
+forbidden_modules = [
+    "fi_core.data.loader",
+    "fi_core.data.layers",
+    "fi_core.storage",
+    "fi_core.files",
+    "fi_core.drivers",
+    "fi_core.logs",
+    "fi_core.manifest",
+    "fi_core.testing",
+    "mssql_python",
+    "oracledb",
+    "httpx",
+    "openpyxl",
+]
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-markers --strict-config --import-mode=importlib -m 'not integration'"
+testpaths = ["tests"]
+xfail_strict = true  # An xfail that starts passing is a failure, not a silent pass.
+filterwarnings = [
+    "error",  # pandas 3 chained assignment only warns; the lost write is otherwise invisible.
+]
+markers = [
+    "integration: needs a real database, container, or network; excluded from the default run",
+]
+
+[tool.coverage.run]
+branch = true  # Statement coverage hides the untaken half of every condition.
+source = ["src/fi_core"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "@overload",
+]
+# Deliberately no fail_under: coverage is a diagnostic here, not a CI gate.

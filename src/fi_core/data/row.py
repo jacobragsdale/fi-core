@@ -1,0 +1,616 @@
+"""Rows: a table's columns declared once, as a pydantic model, and the one boundary every table crosses.
+
+    class Position(Row):
+        as_of: date
+        account_id: Annotated[str, MaxLength(20)]
+        quantity: Annotated[Decimal, Precision(18, 4)] = Field(gt=0)
+        side: Literal["buy", "sell"]
+        updated_at: Annotated[datetime, Zone("America/New_York")] | None
+
+A column is a `str`, `int`, `float`, `bool`, `Decimal` (with its `Precision`), `date`, `datetime` or `Literal` of
+strings, and `| None` where it may be null. The contract is `arrow_schema(row)`, the same for every consumer; a pandas
+frame is a view of an Arrow table with one fixed mapping, `frame(table)`: the pandas-native dtype where one holds the
+type exactly, Arrow-backed where none does, and never `object`.
+
+| Annotation | Arrow | pandas |
+|---|---|---|
+| `float` | `float64` | `float64` (null is NaN) |
+| `int`, `int \\| None` | `int64` | `int64`, `Int64` |
+| `bool`, `bool \\| None` | `bool` | `bool`, `boolean` |
+| `str` | `string` | `str` |
+| `date` | `date32` | `datetime64[ms]` |
+| `datetime` | `timestamp[us, UTC]` | `datetime64[us, UTC]` |
+| `Literal[...]` | `dictionary<int32, string, ordered>` | ordered `CategoricalDtype` |
+| `Decimal` with `Precision(p, s)` | `decimal128(p, s)` | `ArrowDtype(decimal128(p, s))` |
+
+`conform` is the boundary. Arrow converts types, in one matrix that converts only where nothing is lost; vectorized
+masks check nulls, `MaxLength`, `Literal` membership and keys; and pydantic checks rules, on the columns whose field
+declares one (`Field(gt=0)`, `StringConstraints`, `AfterValidator`), its output becoming the column. A row whose values
+fail is found by bisecting the same conversion that failed, so the slow path cannot disagree with the fast one.
+
+Field validators (`@field_validator`, `@model_validator`) are refused: put rules in the annotation. `Row`'s own surface
+is `of` alone, so a column may be named `columns` or `empty`; pydantic still reserves `schema`, `copy`, `json`, `dict`,
+`validate`, `construct` and `from_orm`, which a source renames, as `rename={"schema": "schema_name"}`."""
+
+import functools
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import ROUND_HALF_EVEN, Decimal
+from types import NoneType, UnionType
+from typing import Annotated, Literal, TypeAliasType, Union, cast, get_args, get_origin, override
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic.fields import FieldInfo
+
+from fi_core import _arrow
+from fi_core.data.schema import MaxLength, Precision, Zone
+from fi_core.errors import InvalidData, SchemaError
+
+type Kind = Literal["str", "int", "float", "bool", "decimal", "date", "datetime", "literal"]
+type OnInvalid = Literal["fail", "drop"]
+type Extra = Literal["forbid", "ignore"]
+type Missing = Literal["fail", "default"]
+type Naive = Literal["in_zone", "reject"]
+"""What a naive datetime means: `in_zone`, a wall time in its column's `Zone`, as a source gives it; `reject`, a
+mistake, as in what a job or model returns, where every datetime is aware."""
+
+FAILURES_SHOWN = 20
+"""How many failing rows an `InvalidData` message lists; its `failures` holds them all."""
+MAX_PRECISION = 38
+"""The most digits a decimal holds, in SQL Server and Oracle alike."""
+SAFE_INT = 2**53
+"""The largest integer a float holds exactly: a float converts to an `int` only within it."""
+_OFFSET = r"([Zz]|[+-]\d{2}(:?\d{2})?)$"
+_MARKERS = (Precision, MaxLength, Zone)
+
+
+class RowError(TypeError):
+    """A row class whose fields a table cannot hold. Raised at its class statement."""
+
+
+class Row(BaseModel):
+    """Base of a table's row. Subclass it and annotate one field per column; a field's docstring describes its column."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, validate_default=True, revalidate_instances="always", allow_inf_nan=False, use_attribute_docstrings=True)
+
+    @classmethod
+    @override
+    def __pydantic_init_subclass__(cls, **kwargs: object) -> None:
+        super().__pydantic_init_subclass__(**kwargs)
+        columns(cls)
+
+    @classmethod
+    def of(cls, data: pd.DataFrame) -> pd.DataFrame:
+        """`data` projected to this row's columns, in order, conformed strictly: what a model or job returns. Columns it
+        does not declare are left out; a naive datetime is refused."""
+        return frame(conform(data, cls, name=cls.__name__, extra="ignore")[0])
+
+
+@functools.cache
+def _zone_exists(name: str) -> bool:
+    try:
+        ZoneInfo(name)
+    except ZoneInfoNotFoundError, ValueError:
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class Column:
+    name: str
+    kind: Kind
+    nullable: bool
+    arrow_type: pa.DataType
+    required: bool
+    """No default: a snapshot or result that lacks it fails even under `missing="default"`."""
+    max_length: int | None = None
+    zone: str | None = None
+    """The zone of the column's naive values; None: a naive value is refused."""
+    categories: tuple[str, ...] = ()
+    """A `Literal`'s values, in declared order, which is their order."""
+    rules: bool = False
+    """The field carries pydantic constraints, which `conform` checks after the types."""
+
+
+@functools.cache
+def columns(row: type[Row]) -> tuple[Column, ...]:
+    """`row`'s columns, in order. Raises `RowError`, naming `Row.field`, for a field a table cannot hold."""
+    decorators = row.__pydantic_decorators__
+    if decorators.field_validators or decorators.model_validators:
+        msg = f"{row.__name__}: rows are validated column by column, so put validators in the annotation, as Annotated[float, AfterValidator(fn)]"
+        raise RowError(msg)
+    found = tuple(_column(row, name, info) for name, info in row.model_fields.items())
+    if not found:
+        msg = f"{row.__name__} declares no columns: annotate one field per column"
+        raise RowError(msg)
+    return found
+
+
+def _unwrap(annotation: object, where: str) -> tuple[object, bool, list[object]]:
+    """An annotation's base type, whether it may be null, and the metadata of every `Annotated` around it."""
+    nullable, metadata = False, list[object]()
+    while True:
+        if isinstance(annotation, TypeAliasType):
+            annotation = annotation.__value__
+        elif get_origin(annotation) is Annotated:
+            annotation, *extra = get_args(annotation)
+            metadata.extend(extra)
+        elif get_origin(annotation) in {Union, UnionType}:
+            members = [member for member in get_args(annotation) if member is not NoneType]
+            if len(members) != 1 or nullable:
+                msg = f"{where}: a column is one type, or one type | None, not {annotation}"
+                raise RowError(msg)
+            nullable, annotation = True, members[0]
+        else:
+            return cast("object", annotation), nullable, metadata
+
+
+_KINDS: dict[object, Kind] = {str: "str", int: "int", float: "float", bool: "bool", Decimal: "decimal", date: "date", datetime: "datetime"}
+_ARROW: dict[Kind, pa.DataType] = {"str": pa.string(), "int": pa.int64(), "float": pa.float64(), "bool": pa.bool_(), "date": pa.date32(), "datetime": pa.timestamp("us", tz="UTC")}
+
+
+def _column(row: type[Row], name: str, info: FieldInfo) -> Column:
+    where = f"{row.__name__}.{name}"
+    base, nullable, inner = _unwrap(info.annotation, where)
+    metadata = [*inner, *info.metadata]
+    rules = any(not isinstance(item, _MARKERS) for item in metadata)
+    required = info.is_required()
+    if get_origin(base) is Literal:
+        values = get_args(base)
+        if not all(isinstance(value, str) for value in values):
+            msg = f"{where}: a Literal column's values are strings, not {values}"
+            raise RowError(msg)
+        if markers := [item for item in metadata if isinstance(item, _MARKERS)]:
+            msg = f"{where}: {markers[0]!r} does not apply to a Literal column"
+            raise RowError(msg)
+        return Column(name, "literal", nullable, pa.dictionary(pa.int32(), pa.string(), ordered=True), required, categories=cast("tuple[str, ...]", values), rules=rules)
+    kind = _KINDS.get(base)
+    if kind is None:
+        hint = ": use datetime, and Zone for naive values" if "Datetime" in getattr(base, "__name__", "") else ""
+        msg = f"{where}: {base!r} is not a column type; use str, int, float, bool, Decimal, date, datetime or a Literal of strings{hint}"
+        raise RowError(msg)
+    arrow_type, max_length, zone = _ARROW.get(kind), None, None
+    for item in metadata:
+        match item:
+            case MaxLength(chars=chars) if kind == "str" and chars >= 1:
+                max_length = chars
+            case Precision(precision=p, scale=s) if kind == "decimal" and 1 <= p <= MAX_PRECISION and 0 <= s <= p:
+                arrow_type = pa.decimal128(p, s)
+            case Zone(name=zone_name) if kind == "datetime":
+                if not _zone_exists(zone_name):
+                    msg = f"{where}: {zone_name!r} is not an IANA time zone, such as 'UTC' or 'America/New_York'"
+                    raise RowError(msg)
+                zone = zone_name
+            case MaxLength() | Precision() | Zone():
+                msg = f"{where}: {item!r} does not apply to a {kind} column, or is out of range"
+                raise RowError(msg)
+            case _:
+                pass
+    if arrow_type is None:
+        msg = f"{where}: a Decimal column names its precision and scale, as Annotated[Decimal, Precision(18, 4)]"
+        raise RowError(msg)
+    return Column(name, kind, nullable, arrow_type, required, max_length=max_length, zone=zone, rules=rules)
+
+
+@functools.cache
+def arrow_schema(row: type[Row]) -> pa.Schema:
+    """The row's canonical schema: exact types, nullability from `| None`, and each field's description as metadata."""
+    fields = []
+    for column in columns(row):
+        description = row.model_fields[column.name].description
+        fields.append(pa.field(column.name, column.arrow_type, nullable=column.nullable, metadata={"description": description} if description is not None else None))
+    return pa.schema(fields)
+
+
+def empty(row: type[Row]) -> pd.DataFrame:
+    return frame(empty_table(row))
+
+
+def empty_table(row: type[Row]) -> pa.Table:
+    """No rows, in `arrow_schema(row)`, a `Literal` column's dictionary holding its values, so its frame's categories do."""
+    arrays = [_convert(pa.array([], pa.string()), column, "reject") if column.kind == "literal" else pa.array([], column.arrow_type) for column in columns(row)]
+    return pa.Table.from_arrays(arrays, schema=arrow_schema(row))
+
+
+def frame(table: pa.Table) -> pd.DataFrame:
+    """The table as pandas, by the one mapping of this module's table: a function of the Arrow schema alone, so a
+    Parquet file reads back to the same frame with no row in hand."""
+    if not table.num_columns:
+        return pd.DataFrame(index=pd.RangeIndex(table.num_rows))
+    return pd.DataFrame({field.name: _series(table.column(field.name), field) for field in table.schema})
+
+
+def _series(values: pa.ChunkedArray, field: pa.Field) -> pd.Series:  # noqa: PLR0911 -- one return per type family
+    kind = field.type
+    if pa.types.is_floating(kind):
+        return pd.Series(_arrow.cast_to(values, pa.float64()).to_numpy(), dtype="float64")
+    if pa.types.is_integer(kind):
+        as_int = _arrow.cast_to(values, pa.int64())
+        return pd.Series(pd.array(as_int, dtype="Int64")) if field.nullable or values.null_count else pd.Series(as_int.to_numpy(), dtype="int64")
+    if pa.types.is_boolean(kind):
+        return pd.Series(pd.array(values, dtype="boolean")) if field.nullable or values.null_count else pd.Series(values.to_numpy(), dtype="bool")
+    if pa.types.is_string(kind) or pa.types.is_large_string(kind) or pa.types.is_string_view(kind):
+        return pd.Series(values.to_pandas(), dtype="str")
+    if pa.types.is_date(kind):
+        return pd.Series(_arrow.cast_to(values, pa.timestamp("ms")).to_pandas())
+    if pa.types.is_timestamp(kind) and kind.tz is not None:
+        return pd.Series(_arrow.cast_to(values, pa.timestamp(kind.unit, tz="UTC")).to_pandas())
+    if pa.types.is_dictionary(kind) and (pa.types.is_string(kind.value_type) or pa.types.is_large_string(kind.value_type)):
+        return pd.Series(values.to_pandas())
+    return pd.Series(pd.arrays.ArrowExtensionArray(values))
+
+
+def to_models[R: Row](row: type[R], data: pd.DataFrame) -> list[R]:
+    """A frame's rows as models, for a few rows you want typed attributes on."""
+    return [row.model_validate(record) for record in conform(data, row, name=row.__name__, extra="ignore")[0].to_pylist()]
+
+
+def decimal(series: pd.Series, scale: int) -> pd.Series:
+    """`series` as decimals of `scale` places, rounded half to even from each float's shortest repr (`0.1` is
+    `0.10`, `2.675` is `2.68`): the explicit float to `Decimal` conversion that `conform` will not make for you."""
+    quantum = Decimal(1).scaleb(-scale)
+
+    def exact(value: object) -> Decimal | None:
+        if pd.isna(cast("float", value)):
+            return None
+        number = value if isinstance(value, Decimal) else Decimal(repr(float(cast("float", value)))) if isinstance(value, float) else Decimal(cast("int", value))
+        if not number.is_finite():
+            msg = f"{value!r} is not a finite number"
+            raise ValueError(msg)
+        return number.quantize(quantum, rounding=ROUND_HALF_EVEN)
+
+    values = pa.array([exact(value) for value in series.tolist()], type=pa.decimal128(MAX_PRECISION, scale))
+    return pd.Series(pd.arrays.ArrowExtensionArray(values), index=series.index, name=series.name)
+
+
+class _Refused(Exception):  # noqa: N818 -- internal: a column whose type family cannot become its row's
+    pass
+
+
+def conform(  # noqa: PLR0912 -- the pipeline's steps, in order
+    data: pa.Table | pd.DataFrame, row: type[Row], *, name: str, key: Sequence[str] = (), on_invalid: OnInvalid = "fail", extra: Extra = "forbid", missing: Missing = "fail", naive: Naive = "reject"
+) -> tuple[pa.Table, pd.DataFrame]:
+    """`data` as a table in `arrow_schema(row)`, and the rows it dropped, as text with their `reason`.
+
+    The shape fails at once, whatever `on_invalid` says, with `SchemaError` naming every problem: a missing column
+    (under `missing="default"`, a field with a default is filled with it instead: a snapshot or result written before
+    the row gained the field), a column the row does not declare (under `extra="forbid"`), or a type that cannot
+    convert. A row fails for a value that will not convert without loss, a null where the field may not be one, a
+    string over its `MaxLength`, a rule, a null in `key`, or a key another row shares. Under `fail`, any failing row
+    raises `InvalidData`, listing the first rows and carrying all of them; under `drop`, they are left out. Messages
+    name `name`, the column, and the row by its key."""
+    source, problems = _as_table(data)
+    if not source.num_columns and not source.num_rows:  # an empty JSON response carries no column names
+        return empty_table(row), _failed(source, [], {})
+    declared = columns(row)
+    if extra == "forbid" and (unknown := [column for column in source.column_names if column not in {c.name for c in declared}]):
+        problems.append(f"columns {row.__name__} does not declare: {', '.join(unknown)}")
+    rows = source.num_rows
+    failures: dict[int, list[str]] = {}
+    failed_cells: set[tuple[int, str]] = set()
+    converted: dict[str, pa.Array] = {}
+    for column in declared:
+        if column.name in source.column_names:
+            values = source.column(column.name).combine_chunks()
+        elif missing == "default" and not column.required:
+            default = row.model_fields[column.name].get_default(call_default_factory=True)
+            values = pa.array([default] * rows) if default is not None else pa.nulls(rows)
+        else:
+            problems.append(f"{column.name}: missing, and {row.__name__} has no default for it")
+            continue
+        try:
+            converted[column.name] = _converted(values, column, naive, lambda i, why, c=column.name: _fail(failures, failed_cells, i, c, why))
+        except _Refused as refused:
+            problems.append(f"{column.name}: {refused}")
+    if problems:
+        msg = f"{name} does not match {row.__name__}:\n" + "\n".join(f"  - {problem}" for problem in problems)
+        raise SchemaError(msg, reasons=tuple(problems))
+    _check_limits(declared, converted, key, lambda i, c, why: _fail(failures, failed_cells, i, c, why))
+    for column in declared:
+        if column.rules:
+            converted[column.name] = _apply_rules(row, column, converted[column.name], lambda i, why, c=column.name: _fail(failures, failed_cells, i, c, why))
+    if key:
+        _check_key(converted, key, failures)
+    table = pa.Table.from_arrays([converted[column.name] for column in declared], schema=arrow_schema(row))
+    if not failures:
+        return table, _failed(source, [], {})
+    which = _describer(source, key)
+    reasons = {i: [f"{name}{'.' + c if c else ''} at {which(i)}: {why}" for c, why in found] for i, found in ((i, _split(failures[i])) for i in sorted(failures))}
+    dropped = _failed(source, sorted(reasons), reasons)
+    if on_invalid == "fail":
+        shown = ["; ".join(reasons[i]) for i in sorted(reasons)[:FAILURES_SHOWN]]
+        more = f"\nand {len(reasons) - len(shown)} more rows: InvalidData.failures holds them all" if len(reasons) > len(shown) else ""
+        msg = f"{name}: {len(reasons)} of {rows} rows fail validation\n" + "\n".join(shown) + more
+        raise InvalidData(msg, failures=dropped, reasons=tuple(reason for i in sorted(reasons) for reason in reasons[i]))
+    keep = np.ones(rows, dtype=bool)
+    keep[sorted(failures)] = False
+    return table.filter(pa.array(keep)), dropped
+
+
+def convert_column(row: type[Row], column: str, values: pa.Array | pa.ChunkedArray, *, name: str) -> pa.Array:
+    """One column's values as its field's type, as keys to match on: a patch's `"5"` matches a frame's `5`. A value
+    that does not convert raises `InvalidData`; a type that never does, `SchemaError`."""
+    found = next(item for item in columns(row) if item.name == column)
+    bad: list[str] = []
+    try:
+        converted = _converted(values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values, found, "in_zone", lambda i, why: bad.append(f"row {i}: {why}"))
+    except _Refused as refused:
+        msg = f"{name}.{column}: {refused}"
+        raise SchemaError(msg, reasons=(str(refused),)) from None
+    if bad:
+        msg = f"{name}.{column}: " + "; ".join(bad[:FAILURES_SHOWN])
+        raise InvalidData(msg, reasons=tuple(bad))
+    return converted
+
+
+_SEP = "\x1f"
+
+
+def _fail(failures: dict[int, list[str]], cells: set[tuple[int, str]], i: int, column: str, why: str) -> None:
+    if (i, column) in cells:
+        return  # one reason per cell: a value that did not convert is not also null
+    cells.add((i, column))
+    failures.setdefault(i, []).append(f"{column}{_SEP}{why}")
+
+
+def _split(found: list[str]) -> list[tuple[str, str]]:
+    return [cast("tuple[str, str]", tuple(item.split(_SEP, 1))) for item in found]
+
+
+def _as_table(data: pa.Table | pd.DataFrame) -> tuple[pa.Table, list[str]]:
+    """Everything becomes Arrow first: a frame column by column, so one that will not names itself."""
+    if isinstance(data, pa.Table):
+        return data, []
+    names = [str(column) for column in data.columns]
+    if repeated := sorted({column for column in names if names.count(column) > 1}):
+        return pa.table({}), [f"columns repeated: {', '.join(repeated)}"]
+    arrays, problems = {}, []
+    for column, label in zip(data.columns, names, strict=True):
+        try:
+            arrays[label] = pa.array(data[column], from_pandas=True)
+        except (pa.ArrowInvalid, pa.ArrowTypeError) as error:
+            problems.append(f"{label}: {_first_line(error)}")
+    return pa.table(arrays), problems
+
+
+def _converted(values: pa.Array, column: Column, naive: Naive, fail: Callable[[int, str], None]) -> pa.Array:
+    """One column as its type. A value that will not convert fails its row; the rest convert."""
+    if pa.types.is_dictionary(values.type):
+        values = values.dictionary_decode()
+
+    def convert(part: pa.Array) -> pa.Array:
+        try:
+            return _convert(part, column, naive)
+        except pa.ArrowNotImplementedError as error:
+            msg = f"a {part.type} column cannot become {column.kind}: {_first_line(error)}"
+            raise _Refused(msg) from None
+
+    try:
+        return convert(values)
+    except pa.ArrowInvalid as error:
+        bad = _failing(values, convert)
+        if not bad:
+            raise _Refused(_first_line(error)) from None
+    for i, why in bad:
+        fail(i, why)
+    mask = np.zeros(len(values), dtype=bool)
+    mask[[i for i, _ in bad]] = True
+    return convert(_arrow_if_else(pa.array(mask), pa.nulls(len(values), values.type), values))
+
+
+def _arrow_if_else(mask: pa.Array, left: pa.Array, right: pa.Array) -> pa.Array:
+    return cast("pa.Array", _arrow.if_else(mask, left, right))
+
+
+def _failing(values: pa.Array, convert: Callable[[pa.Array], pa.Array], lo: int = 0) -> list[tuple[int, str]]:
+    """The values `convert` refuses, with why, found by bisecting it: the happy path pays nothing."""
+    try:
+        convert(values)
+    except pa.ArrowInvalid as error:
+        if len(values) == 1:
+            return [(lo, _first_line(error))]
+        mid = len(values) // 2
+        return _failing(values.slice(0, mid), convert, lo) + _failing(values.slice(mid), convert, lo + mid)
+    return []
+
+
+def _is_text(kind: pa.DataType) -> bool:
+    return bool(pa.types.is_string(kind) or pa.types.is_large_string(kind) or pa.types.is_string_view(kind))
+
+
+def _convert(values: pa.Array, column: Column, naive: Naive) -> pa.Array:  # noqa: C901, PLR0911, PLR0912 -- the conversion matrix, one branch per (source family, target kind)
+    """The matrix: raises `pa.ArrowInvalid` for a value that will not convert without loss, `_Refused` for a type
+    family that never does."""
+    kind, target = values.type, column.arrow_type
+    if pa.types.is_null(kind):
+        return pa.nulls(len(values), target)
+    text, integer, floating, decimal_ = _is_text(kind), pa.types.is_integer(kind), pa.types.is_floating(kind), pa.types.is_decimal(kind)
+    match column.kind:
+        case "str" if text:
+            return _cast(values, target)
+        case "int" if integer or decimal_ or text:
+            return _cast(values, target)
+        case "int" if floating:
+            _check_whole(values)
+            return _cast(values, target, safe=False)
+        case "float" if floating or integer or decimal_ or text:
+            converted = _cast(values, target)
+            if _arrow.any_true(_arrow.invert(_arrow.fill_null(_arrow.is_finite(converted), value=True))):
+                msg = f"{_first(values, _arrow.invert(_arrow.fill_null(_arrow.is_finite(converted), value=True)))!r} is not a finite number"
+                raise pa.ArrowInvalid(msg)
+            return converted
+        case "decimal" if decimal_ or text:
+            return _cast(values, target)
+        case "decimal" if integer:
+            return _cast(_cast(_cast(values, pa.int64()), pa.decimal128(MAX_PRECISION, 0)), target)
+        case "decimal" if floating:
+            msg = f"a float column does not convert to {target} exactly: round it explicitly, as fi_core.data.decimal(series, {target.scale})"
+            raise _Refused(msg)
+        case "bool" if pa.types.is_boolean(kind) or text:
+            return _cast(values, target)
+        case "bool" if integer:
+            if _arrow.any_true(bad := _arrow.and_(_arrow.is_valid(values), _arrow.invert(_arrow.is_in(values, pa.array([0, 1], kind))))):
+                msg = f"{_first(values, bad)!r} is not a boolean: only 0 and 1 are"
+                raise pa.ArrowInvalid(msg)
+            return _cast(values, target)
+        case "date" if pa.types.is_date(kind) or text:
+            return _cast(values, target)
+        case "date" if pa.types.is_timestamp(kind) and kind.tz is None:
+            dates = _cast(values, target, safe=False)
+            if _arrow.any_true(bad := _arrow.fill_null(_arrow.not_equal(_cast(dates, kind), values), value=False)):
+                msg = f"{_first(values, bad)} has a time of day, so it is not a date"
+                raise pa.ArrowInvalid(msg)
+            return dates
+        case "datetime" if pa.types.is_timestamp(kind) and kind.tz is not None:
+            return _microseconds(values, target)
+        case "datetime" if pa.types.is_timestamp(kind):
+            if naive == "reject" or column.zone is None:
+                raise _Refused(_naive_refusal(column, naive))
+            return _localized(values, column.zone)
+        case "datetime" if text:
+            return _parsed_datetimes(values, column, naive)
+        case "literal" if text:
+            index = _arrow.index_in(values, pa.array(column.categories, pa.string()))
+            if _arrow.any_true(bad := _arrow.and_(_arrow.is_valid(values), _arrow.is_null(index))):
+                msg = f"{_first(values, bad)!r} is not one of {list(column.categories)}"
+                raise pa.ArrowInvalid(msg)
+            return pa.DictionaryArray.from_arrays(_cast(index, pa.int32()), pa.array(column.categories, pa.string()), ordered=True)
+        case _:
+            pass
+    msg = f"a {kind} column cannot become {column.kind}" + (" ({list(column.categories)})" if column.kind == "literal" else "")
+    raise _Refused(msg)
+
+
+def _cast(values: pa.Array, target: pa.DataType, *, safe: bool = True) -> pa.Array:
+    return cast("pa.Array", _arrow.cast_to(values, target, safe=safe))
+
+
+def _first(values: pa.Array, mask: _arrow.Values) -> object:
+    return values.filter(cast("pa.Array", mask))[0].as_py()
+
+
+def _check_whole(values: pa.Array) -> None:
+    """A float becomes an int only if it is whole and within `SAFE_INT`: past it, a float has already lost digits."""
+    as_float = _cast(values, pa.float64())
+    finite = _arrow.fill_null(_arrow.is_finite(as_float), value=True)
+    whole = _arrow.and_(finite, _arrow.equal(_arrow.floor(as_float), as_float))
+    small = _arrow.invert(_arrow.greater(_arrow.abs_of(as_float), float(SAFE_INT)))
+    bad = _arrow.fill_null(_arrow.invert(_arrow.and_(whole, small)), value=False)
+    if _arrow.any_true(bad):
+        msg = f"{_first(values, bad)!r} is not a whole number within ±2**53, so it is not an int without loss"
+        raise pa.ArrowInvalid(msg)
+
+
+def _microseconds(values: pa.Array, target: pa.DataType) -> pa.Array:
+    try:
+        return _cast(values, target)
+    except pa.ArrowInvalid as error:
+        msg = f"{_first_line(error)}: a datetime keeps microseconds, and a value finer than that (as datetime2(7)'s seventh digit) does not fit"
+        raise pa.ArrowInvalid(msg) from None
+
+
+def _localized(values: pa.Array, zone: str) -> pa.Array:
+    """Naive wall times in `zone` as UTC instants; an ambiguous or nonexistent wall time (DST) raises."""
+    wall = _microseconds(values, pa.timestamp("us"))
+    return _cast(_arrow.assume_timezone(wall, zone), pa.timestamp("us", tz="UTC"))
+
+
+def _naive_refusal(column: Column, naive: Naive) -> str:
+    if column.zone is None:
+        return f"naive datetimes, and {column.name} names no Zone: give the values a zone, or annotate the field Annotated[datetime, Zone(...)]"
+    return f"naive datetimes where aware ones are expected: give them a zone, as .dt.tz_localize({column.zone!r}), or convert them to UTC" if naive == "reject" else ""
+
+
+def _parsed_datetimes(values: pa.Array, column: Column, naive: Naive) -> pa.Array:
+    """ISO 8601 text: with an offset, an instant; without one, a wall time in the column's zone, where that is allowed."""
+    aware = _arrow.fill_null(_arrow.matches(values, _OFFSET), value=True)
+    if not _arrow.any_true(_arrow.invert(aware)):
+        return _cast(values, column.arrow_type)
+    if naive == "reject" or column.zone is None:
+        msg = f"{_first(values, _arrow.invert(aware))!r} has no offset: " + _naive_refusal(column, naive)
+        raise pa.ArrowInvalid(msg)
+    nulls = pa.nulls(len(values), values.type)
+    instants = _cast(_arrow_if_else(cast("pa.Array", aware), values, nulls), column.arrow_type)
+    walls = _localized(_cast(_arrow_if_else(cast("pa.Array", aware), nulls, values), pa.timestamp("us")), column.zone)
+    return _arrow_if_else(cast("pa.Array", aware), instants, walls)
+
+
+def _check_limits(declared: Sequence[Column], converted: dict[str, pa.Array], key: Sequence[str], fail: Callable[[int, str, str], None]) -> None:
+    for column in declared:
+        values = converted[column.name]
+        if (not column.nullable or column.name in key) and values.null_count:
+            why = "is null, and the key may have no null" if column.name in key else "is null, and the field may not be"
+            for i in np.flatnonzero(_mask(_arrow.is_null(values))):
+                fail(int(i), column.name, why)
+        if column.max_length is not None and len(values):
+            lengths = _arrow.utf8_length(values)
+            for i in np.flatnonzero(_mask(_arrow.fill_null(_arrow.greater(lengths, column.max_length), value=False))):
+                fail(int(i), column.name, f"{values[int(i)].as_py()!r} is {lengths[int(i)].as_py()} characters, more than its MaxLength({column.max_length})")
+
+
+def _mask(values: _arrow.Values) -> np.ndarray:
+    return np.asarray(values.to_numpy(zero_copy_only=False), dtype=bool)
+
+
+@functools.cache
+def _adapter(row: type[Row], name: str) -> TypeAdapter[list[object]]:
+    info = row.model_fields[name]
+    annotation = Annotated[info.annotation, *info.metadata] if info.metadata else info.annotation  # ty: ignore[invalid-type-form] -- built from the row's field at runtime
+    return TypeAdapter(list[annotation], config=ConfigDict(allow_inf_nan=False))  # ty: ignore[invalid-type-form] -- built from the row's field at runtime
+
+
+def _apply_rules(row: type[Row], column: Column, values: pa.Array, fail: Callable[[int, str], None]) -> pa.Array:
+    """The field's pydantic rules over the column: a value that breaks one fails its row, and the validated values are
+    the column, so a validator that transforms keeps working."""
+    adapter = _adapter(row, column.name)
+    python = values.to_pylist()
+    try:
+        validated = adapter.validate_python(python)
+    except ValidationError as error:
+        bad: set[int] = set()
+        for found in error.errors():
+            i = int(found["loc"][0])
+            bad.add(i)
+            fail(i, f"{found['msg']} (got {found['input']!r})")
+        good = [i for i in range(len(python)) if i not in bad]
+        kept = iter(adapter.validate_python([python[i] for i in good]))
+        validated = [next(kept) if i not in bad else None for i in range(len(python))]
+    if column.kind == "literal":
+        return _convert(pa.array(validated, pa.string()), column, "reject")
+    return pa.array(validated, type=column.arrow_type)
+
+
+def _check_key(converted: dict[str, pa.Array], key: Sequence[str], failures: dict[int, list[str]]) -> None:
+    """Rows that pass all else and share their key with another such row: every one of them fails."""
+    passing = np.ones(len(converted[key[0]]), dtype=bool)
+    passing[list(failures)] = False
+    keys = frame(pa.table({column: converted[column] for column in key}))[passing]
+    sizes = keys.assign(_rows=1).groupby(list(key), dropna=False, observed=True, sort=False)["_rows"].transform("size").to_numpy()
+    for i, size in zip(np.flatnonzero(passing), sizes, strict=True):
+        if size > 1:
+            failures.setdefault(int(i), []).append(f"{_SEP}{size} rows share its key ({', '.join(key)})")
+
+
+def _describer(source: pa.Table, key: Sequence[str]) -> Callable[[int], str]:
+    present = [column for column in key if column in source.column_names]
+
+    def which(i: int) -> str:
+        return ", ".join(f"{column} {source.column(column)[i].as_py()!r}" for column in present) or f"row {i}"
+
+    return which
+
+
+def _failed(source: pa.Table, rows: Sequence[int], reasons: dict[int, list[str]]) -> pd.DataFrame:
+    """The failing rows, each value as text, null as null, with their `reason`, a row's joined by `; `."""
+    picked = source.take(pa.array(rows, pa.int64())) if source.num_columns else source
+    text = {column: pd.Series([None if value is None else str(value) for value in picked.column(column).to_pylist()], dtype="str") for column in picked.column_names}
+    return pd.DataFrame({**text, "reason": pd.Series(["; ".join(reasons[i]) for i in rows], dtype="str")})
+
+
+def _first_line(error: BaseException) -> str:
+    return str(error).strip().splitlines()[0] if str(error).strip() else type(error).__name__

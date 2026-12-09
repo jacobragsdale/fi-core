@@ -1,0 +1,404 @@
+"""`Dataset` and `Provider`: one table declared once, beside its row: what it is, where it comes from, what its query
+takes, and the rules its rows meet. A declaration only: importing one opens nothing. The `Loader` fetches it.
+
+| Question | Fields |
+|---|---|
+| What | `name`, `row`, `key` |
+| Where from | `source` + `query`, or `providers` + `default_provider` |
+| With what | `needs`, `fills` (`.given`), `per`, `batch_on` |
+| Held to what | `empty`, `extra_columns`, `on_invalid`, `max_invalid`, `check` |
+| Tuning | `batch_size`, `timeout`, `max_rows`, `cacheable` |
+
+`(source, query)` asks `source` for `query`. For a SQL source a `Path`, or a `str` ending in `.sql`, is a file and any
+other `str` inline SQL; for `file`, a path or URL; for `http`, a `str` is a GET of a path with the binds as query
+parameters, and an `Http` is anything more. A callable query, a `FetchFn`, is never passed to a source: the loader opens
+the dataset's source and calls it with a `FetchContext`. A fetch that depends on another dataset says so as any
+dataset does, with `needs` and `.given(...)`, and reads them in `ctx.binds`.
+
+On a model's or job's class of datasets, a dataset is a descriptor: the class attribute is the `Dataset`, and the
+instance attribute its frame. Its `name`, left empty, is the attribute it is declared under."""
+
+import hashlib
+import inspect
+import json
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import KW_ONLY, dataclass, field, replace
+from datetime import date, datetime
+from pathlib import Path
+from typing import Literal, Protocol, Self, cast, overload, runtime_checkable
+
+import pandas as pd
+import pyarrow as pa
+
+from fi_core.data.graph import RESERVED, Column, Fill, fits, is_list, need_type
+from fi_core.data.row import OnInvalid, Row, arrow_schema, columns, conform, empty, frame
+from fi_core.data.source import Bind
+from fi_core.errors import InvalidData, NotReady
+
+type Empty = Literal["not_ready", "error", "allow"]
+"""What a load of no rows means: `not_ready`, the data has not landed (exit 3); `error`, a bug (exit 5); `allow`, fine."""
+type Check = Callable[[pd.DataFrame], None] | Callable[[pd.DataFrame, date], None]
+type Part = tuple[pd.DataFrame, pd.DataFrame]
+"""Rows that passed, as the dataset's frame, and those dropped, as text with their `reason`."""
+
+
+@dataclass(frozen=True)
+class NextLink:
+    """Pages linked from each response: the next page's URL is the value at `path`, a dot-path, until it is null."""
+
+    path: str
+
+
+@dataclass(frozen=True)
+class Cursor:
+    """Pages by cursor: send `param` set to the value at `path`, a dot-path in each response, until it is null."""
+
+    param: str
+    path: str
+
+
+@dataclass(frozen=True)
+class Http:
+    """A query for an `http` source that is more than a GET of a path. Strings in `path`, `params` and `body` may name
+    binds, as `"/v1/prices/{as_of_date}"`."""
+
+    path: str
+    method: Literal["GET", "POST"] = "GET"
+    params: Mapping[str, str] = field(default_factory=dict)
+    body: object | None = None
+    """JSON."""
+    records_path: str | None = None
+    """The dot-path of the records in each response; None: the response is the records."""
+    paginate: NextLink | Cursor | None = None
+    max_pages: int = 1000
+    on_404: Literal["error", "not_ready", "empty"] = "error"
+
+
+class HttpResponse(Protocol):
+    @property
+    def status_code(self) -> int: ...
+
+    def json(self) -> object: ...
+
+
+@runtime_checkable
+class HttpClient(Protocol):
+    """An HTTP client bound to a source's base URL, sign-in, timeout and logging."""
+
+    def get(self, url: str, *, params: Mapping[str, str] | None = None) -> HttpResponse: ...
+
+    def post(self, url: str, *, json: object = None, params: Mapping[str, str] | None = None) -> HttpResponse: ...
+
+
+class FetchContext(Protocol):
+    """What a `FetchFn` is called with."""
+
+    @property
+    def binds(self) -> Mapping[str, Bind]:
+        """The run's scope and this dataset's filled needs: one batch of them, when batched."""
+        ...
+
+    @property
+    def http(self) -> HttpClient:
+        """The dataset's source, opened."""
+        ...
+
+
+type FetchFn = Callable[[FetchContext], pa.Table | pd.DataFrame | list[dict[str, object]]]
+type Query = str | Path | Http | FetchFn
+
+
+def is_fetch(query: Query) -> bool:
+    return not isinstance(query, str | Path | Http)
+
+
+@dataclass(frozen=True)
+class Provider:
+    """One backend of a dataset: its source and query, and what makes its columns the row's."""
+
+    source: str
+    """The name of a source the environment defines; `file` always exists."""
+    query: Query
+    rename: Mapping[str, str] = field(default_factory=dict)
+    """`{source column: row field}`, applied before validation. A nested JSON field is named by its dot-path, as
+    `{"quote.close": "price"}`."""
+    transform: Callable[[pa.Table], pa.Table] | None = None
+    """A pure function applied after `rename` and before validation, for what a backend does not produce directly."""
+    batch_size: int | None = None
+    timeout: float | None = None
+    max_rows: int | None = None
+
+    def __post_init__(self) -> None:
+        if any(value is not None and value <= 0 for value in (self.batch_size, self.timeout, self.max_rows)):
+            msg = f"provider ({self.source}, {self.query}): batch_size, timeout and max_rows are positive where given"
+            raise ValueError(msg)
+        targets = list(self.rename.values())
+        if len(set(targets)) != len(targets):
+            msg = f"provider ({self.source}, {self.query}): rename maps more than one column to the same field: {dict(self.rename)}"
+            raise ValueError(msg)
+
+    def prepare(self, table: pa.Table, *, name: str) -> pa.Table:
+        """`rename`, then `transform`."""
+        if self.rename:
+            names = [self.rename.get(column, column) for column in table.column_names]
+            if repeated := sorted({column for column in names if names.count(column) > 1}):
+                msg = f"{name}: after its provider's rename, more than one column is named {repeated}"
+                raise InvalidData(msg)
+            table = table.rename_columns(names)
+        return self.transform(table) if self.transform is not None else table
+
+
+class _Frames(Protocol):
+    @property
+    def frames(self) -> Mapping[str, pd.DataFrame]: ...
+
+
+@dataclass(frozen=True, eq=False)  # by identity: a declaration, and its mappings do not hash
+class Dataset:
+    name: str
+    """Names its frame and its snapshot file. Empty: the attribute it is declared under."""
+    row: type[Row]
+    _: KW_ONLY
+    key: tuple[str, ...] = ()
+    """Columns whose values no two rows share."""
+    source: str | None = None
+    query: Query | None = None
+    providers: Mapping[str, Provider] = field(default_factory=dict)
+    """Named backends, chosen by the environment without changing consumers. Excludes `source` and `query`."""
+    default_provider: str | None = None
+    """None: the first declared."""
+    needs: Mapping[str, object] = field(default_factory=dict)
+    """The values its query takes beyond the run's scope, by name and type: `str`, `int`, `float`, `date`,
+    `datetime`, or `list[...]` of one, as `{"item_ids": list[str]}`. Filled with `.given(...)`."""
+    fills: Mapping[str, Fill] = field(default_factory=dict)
+    per: str | None = None
+    """The column that slices it per portfolio: read in batches of the run's portfolios. None reads it whole."""
+    batch_on: str | None = None
+    """The list sent in batches: `portfolios` with `per`, else its only list need. With two list needs, name one."""
+    empty: Empty | None = None
+    """None: `allow` with `per`, `not_ready` without."""
+    extra_columns: Literal["ignore", "forbid"] = "ignore"
+    """A source column the row does not declare: ignored, as from a wide view, or refused."""
+    on_invalid: OnInvalid = "fail"
+    max_invalid: float = 0.01
+    """Under `drop`, the most of its rows that may be dropped before the load fails, as a fraction."""
+    check: Check | None = None
+    """Rules across rows, called with `(frame)` or `(frame, as_of_date)`: raises `ValueError` on rows that disagree,
+    or `NotReady` when the data has not landed."""
+    batch_size: int | None = None
+    timeout: float | None = None
+    max_rows: int | None = None
+    cacheable: bool = False
+    """Whether a loader's cache may answer it, by `cache_key`."""
+
+    def __post_init__(self) -> None:
+        columns(self.row)
+        self._check_providers()
+        fields = self.row.model_fields
+        if missing := [column for column in self.key if column not in fields]:
+            msg = f"dataset {self.name}: its key names {missing}, which are not fields of {self.row.__name__}"
+            raise TypeError(msg)
+        if self.per is not None and self.per not in fields:
+            msg = f"dataset {self.name}: per={self.per!r} is not a field of {self.row.__name__}: name the column that holds each row's portfolio id"
+            raise TypeError(msg)
+        self._check_needs()
+        if any(value is not None and value <= 0 for value in (self.batch_size, self.timeout, self.max_rows)):
+            msg = f"dataset {self.name}: batch_size, timeout and max_rows are positive where given"
+            raise ValueError(msg)
+        if not 0 <= self.max_invalid <= 1:
+            msg = f"dataset {self.name}: max_invalid is a fraction of its rows, from 0 to 1, not {self.max_invalid}"
+            raise ValueError(msg)
+
+    def __set_name__(self, owner: type, name: str) -> None:
+        if not self.name:
+            object.__setattr__(self, "name", name)
+
+    def _check_providers(self) -> None:
+        if self.providers:
+            if self.source is not None or self.query is not None:
+                msg = f"dataset {self.name}: give either source and query, or providers, not both"
+                raise TypeError(msg)
+            if self.default_provider is None:
+                object.__setattr__(self, "default_provider", next(iter(self.providers)))
+            elif self.default_provider not in self.providers:
+                msg = f"dataset {self.name}: default_provider={self.default_provider!r} is not one of its providers, {sorted(self.providers)}"
+                raise ValueError(msg)
+        elif self.default_provider is not None:
+            msg = f"dataset {self.name}: default_provider={self.default_provider!r} requires providers"
+            raise ValueError(msg)
+        elif self.source is None or self.query is None:
+            msg = f"dataset {self.name}: give both source and query, or providers"
+            raise TypeError(msg)
+
+    def _check_needs(self) -> None:
+        for name, annotation in self.needs.items():
+            need_type(name, annotation, dataset=self.name)
+        if reserved := sorted(set(self.needs) & set(RESERVED)):
+            msg = f"dataset {self.name}: {reserved} are binds the run's scope gives, not needs: name the need otherwise"
+            raise TypeError(msg)
+        lists = [name for name, annotation in self.needs.items() if is_list(annotation)]
+        if self.batch_on is None:
+            if self.per is None and len(lists) > 1:
+                msg = f"dataset {self.name}: it has two list needs, {lists}, and no per: say which is sent in batches, with batch_on"
+                raise TypeError(msg)
+            object.__setattr__(self, "batch_on", "portfolios" if self.per is not None else lists[0] if lists else None)
+        elif self.batch_on == "portfolios" and self.per is None:
+            msg = f"dataset {self.name}: batch_on='portfolios' needs per, the column that holds each row's portfolio id"
+            raise TypeError(msg)
+        elif self.batch_on != "portfolios" and self.batch_on not in lists:
+            msg = f"dataset {self.name}: batch_on={self.batch_on!r} is not one of its list needs, {lists}{', nor portfolios' if self.per is not None else ''}"
+            raise TypeError(msg)
+        if unknown := sorted(set(self.fills) - set(self.needs)):
+            msg = f"dataset {self.name}: it has no need named {unknown}; its needs are {sorted(self.needs) or 'none'}"
+            raise TypeError(msg)
+        for name, fill in self.fills.items():
+            if not fits(self.needs[name], fill):
+                msg = f"dataset {self.name}: need {name} is {self.needs[name]!r}, which {fill!r} cannot fill: a column fills a list of its values' type"
+                raise TypeError(msg)
+
+    def provider(self, name: str | None = None) -> Provider:
+        """The named provider, else the default, or the single `(source, query)` as a `Provider`."""
+        if self.providers:
+            chosen = self.default_provider if name is None else name
+            if chosen is None or chosen not in self.providers:
+                msg = f"dataset {self.name}: no provider {chosen!r}; its providers are {sorted(self.providers)}"
+                raise LookupError(msg)
+            return self.providers[chosen]
+        if name is not None:
+            msg = f"dataset {self.name}: no provider {name!r}; it declares a single source ({self.source}) and no named providers"
+            raise LookupError(msg)
+        return Provider(source=cast("str", self.source), query=cast("Query", self.query))
+
+    def all_providers(self) -> dict[str | None, Provider]:
+        """Every provider by name; `None` names a single-source dataset's."""
+        return dict(self.providers.items()) if self.providers else {None: self.provider()}
+
+    def using(self, name: str) -> Dataset:
+        """This dataset pinned to one of its providers."""
+        return replace(self, providers={name: self.provider(name)}, default_provider=name)
+
+    def given(self, **fills: Fill) -> Dataset:
+        """This dataset with its needs filled: `SCORES.given(item_ids=positions["item_id"])`."""
+        return replace(self, fills={**self.fills, **fills})
+
+    def file(self, path: str | Path) -> Dataset:
+        """The same dataset read from a file, for a what-if or a test."""
+        return replace(self, source="file", query=path, providers={}, default_provider=None)
+
+    def __getitem__(self, column: str) -> Column:
+        """One of its columns, as the values that fill another dataset's list need: `positions["item_id"]`."""
+        if column not in self.row.model_fields:
+            msg = f"dataset {self.name} has no column {column!r}: its columns are {list(self.row.model_fields)}"
+            raise KeyError(msg)
+        return Column(self.name, column, self.row.model_fields[column].annotation)
+
+    def depends_on(self) -> tuple[str, ...]:
+        """The names of the datasets its fills read, which load before it."""
+        return tuple(dict.fromkeys(name for fill in self.fills.values() for name in fill.datasets()))
+
+    @overload
+    def __get__(self, instance: None, owner: type) -> Self: ...
+    @overload
+    def __get__(self, instance: _Frames, owner: type) -> pd.DataFrame: ...
+    def __get__(self, instance: _Frames | None, owner: type) -> Self | pd.DataFrame:
+        return self if instance is None else instance.frames[self.name]
+
+    @property
+    def empty_rule(self) -> Empty:
+        if self.empty is not None:
+            return self.empty
+        return "allow" if self.per is not None else "not_ready"
+
+    def arrow_schema(self) -> pa.Schema:
+        return arrow_schema(self.row)
+
+    def cache_key(self, provider: str | None, binds: Mapping[str, object]) -> str:
+        """A SHA-256 hex digest naming one load: the dataset's name, the provider that answers it, its row schema (Arrow
+        fields and the fields' rules) and its binds, sorted. A change to any of them is another key. A list and a tuple
+        of the same values are the same bind; a date and its text are not."""
+        fields = [[item.name, str(item.type), item.nullable] for item in self.arrow_schema()]
+        schema = {"arrow": fields, "rules": self.row.model_json_schema(mode="validation")}
+        canonical = {name: _canonical(value, dataset=self.name, bind=name) for name, value in sorted(binds.items())}
+        text = json.dumps([self.name, provider, schema, canonical], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    def validate(self, data: pa.Table | pd.DataFrame) -> Part:
+        """One fetch's rows, held to the row: naive datetimes are wall times in their `Zone`, as sources give them."""
+        table, dropped = conform(data, self.row, name=self.name, key=self.key, on_invalid=self.on_invalid, extra=self.extra_columns, naive="in_zone")
+        return frame(table), dropped
+
+    def saved(self, data: pa.Table | pd.DataFrame) -> pd.DataFrame:
+        """Rows a snapshot, layer or patch saved, before the row may have gained a field: a field with a default is
+        filled, one the row dropped is ignored, and every row must pass."""
+        table, _ = conform(data, self.row, name=self.name, key=self.key, extra="ignore", missing="default", naive="in_zone")
+        return frame(table)
+
+    def finish(self, parts: Sequence[Part], as_of_date: date | None = None) -> Part:
+        """Every fetch of one load as one frame, held to the rules across fetches: a key two fetches share fails under
+        `fail` and drops every row of it under `drop`; more than `max_invalid` dropped fails; no rows is as `empty`
+        says; then `check`. Raises `InvalidData` or `NotReady`."""
+        frames = [part for part, _ in parts if len(part)]
+        whole = pd.concat(frames, ignore_index=True) if frames else empty(self.row)
+        drops = [dropped for _, dropped in parts if len(dropped)]
+        dropped = pd.concat(drops, ignore_index=True) if drops else pd.DataFrame({"reason": pd.Series([], dtype="str")})
+        if len(frames) > 1 and self.key and (shared := whole.duplicated(list(self.key), keep=False)).any():
+            examples = whole.loc[shared, list(self.key)].head(3).astype("str").to_dict("records")
+            reason = f"{', '.join(self.key)} returned by more than one batch"
+            if self.on_invalid == "fail":
+                msg = f"{self.name}: duplicate {self.key} across batches, e.g. {examples}: does the query filter on its batch's ids?"
+                raise InvalidData(msg, failures=_as_text(whole.loc[shared], reason))
+            dropped = pd.concat([dropped, _as_text(whole.loc[shared], reason)], ignore_index=True)
+            whole = whole.loc[~shared].reset_index(drop=True)
+        if (rows := len(whole) + len(dropped)) and len(dropped) / rows > self.max_invalid:
+            msg = f"{self.name}: {len(dropped)} of {rows} rows fail validation, more than its max_invalid of {self.max_invalid:.2%}"
+            raise InvalidData(msg, failures=dropped)
+        if rows == 0 and self.empty_rule != "allow":
+            when = f" for {as_of_date}" if as_of_date is not None else ""
+            if self.empty_rule == "not_ready":
+                msg = f"{self.name}: no rows{when}: has its data landed? Declare empty='allow' if none is acceptable"
+                raise NotReady(msg)
+            msg = f"{self.name}: no rows{when}, and it declares empty='error'"
+            raise InvalidData(msg)
+        if self.check is not None:
+            try:
+                _run_check(self.check, whole, as_of_date, name=self.name)
+            except NotReady:
+                raise
+            except ValueError as error:
+                msg = f"{self.name}: its check failed: {error}"
+                raise InvalidData(msg) from error
+        return whole, dropped
+
+
+def _run_check(check: Check, data: pd.DataFrame, as_of_date: date | None, *, name: str) -> None:
+    """Call `check` with `(frame)` when it takes one argument, else with `(frame, as_of_date)`."""
+    parameters = inspect.signature(check).parameters.values()
+    positional = [p for p in parameters if p.kind in {inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD}]
+    if len(positional) == 1 and not any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in parameters):
+        cast("Callable[[pd.DataFrame], None]", check)(data)
+        return
+    if as_of_date is None:
+        msg = f"{name}: its check takes as_of_date, and the run's scope gives none"
+        raise TypeError(msg)
+    cast("Callable[[pd.DataFrame, date], None]", check)(data, as_of_date)
+
+
+def _canonical(value: object, *, dataset: str, bind: str) -> object:
+    match value:
+        case None | bool() | int() | float() | str():
+            return value
+        case datetime():
+            return {"$datetime": value.isoformat()}
+        case date():
+            return {"$date": value.isoformat()}
+        case tuple() | list():
+            return [_canonical(item, dataset=dataset, bind=bind) for item in cast("Sequence[object]", value)]
+        case _:
+            msg = f"dataset {dataset}: bind {bind}={value!r} is a {type(value).__name__}, which no cache key holds: a bind is a str, int, float, date, datetime, or a list of one"
+            raise TypeError(msg)
+
+
+def _as_text(rows: pd.DataFrame, reason: str) -> pd.DataFrame:
+    """Typed rows as dropped rows are kept: each value as text, null as null, with their `reason`."""
+    text = {str(column): pd.Series([None if pd.isna(value) else str(value) for value in rows[column].tolist()], dtype="str") for column in rows.columns}
+    return pd.DataFrame({**text, "reason": pd.Series([reason] * len(rows), dtype="str")})
