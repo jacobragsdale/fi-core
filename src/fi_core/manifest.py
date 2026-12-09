@@ -27,13 +27,16 @@ def extract_required_vars(
 ) -> tuple[list[str], list[str]]:
     """The variables a run reads, as `(plain, secrets)`, each sorted: `FI_ENVIRONMENTS` and `FI_ENVIRONMENT`, the
     framework's `snapshot_root_var`, and every `${VAR}` in the environment's definitions of the `sources` and
-    `destinations` it uses and in its `snapshot_root`. A source read only never asks for its `write` sub-table."""
+    `destinations` it uses and in its `snapshot_root`. A source read only never asks for its `write` sub-table; a
+    destination that is not under `env_destinations` is the source of that name, written with its `write` login, as
+    `open_destination` opens it."""
     plain: set[str] = {FI_ENVIRONMENTS_ENV, FI_ENVIRONMENT_ENV}
     if snapshot_root_var is not None:
         plain.add(snapshot_root_var)
+    written = {**env_sources, **env_destinations}
     used = {
         "sources": {name: {key: value for key, value in env_sources[name].items() if not (read_only_sources and key == WRITE)} for name in sorted(set(sources)) if name in env_sources},
-        "destinations": {name: dict(env_destinations[name]) for name in sorted(set(destinations)) if name in env_destinations},
+        "destinations": {name: dict(written[name]) for name in sorted(set(destinations)) if name in written},
         "snapshot_root": env_snapshot_root,
     }
     found, secrets = extract_env_vars(used)

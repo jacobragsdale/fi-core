@@ -9,11 +9,11 @@ import httpx
 import pyarrow as pa
 import pytest
 
-from fi_core.data import Row, ShadowRoute
+from fi_core.data import Dataset, Row, ShadowRoute
 from fi_core.data.loader import Policy
 from fi_core.drivers.mssql import MssqlDatabase
 from fi_core.drivers.oracle import OracleDatabase
-from fi_core.environments import Environment, NoopDestination, open_destination, open_source, open_sources, read, resolve_environment_selector
+from fi_core.environments import Environment, NoopDestination, open_destination, open_loader, open_source, open_sources, read, resolve_environment_selector
 from fi_core.files import FileSource, ParquetDestination
 from fi_core.http import HttpSource
 from fi_core.storage import Root
@@ -353,6 +353,61 @@ def test_a_source_opened_as_a_destination_needs_its_write_variables(adapters: Pa
     opened, closed = events(adapters)
     assert opened["config"] == {"kind": "contoso_adapters:Adapter", "events": str(adapters), "user": "reader", "write": {"user": "writer", "password": "pw"}}
     assert closed["event"] == "close"
+
+
+WAREHOUSE = {
+    "kind": "mssql",
+    "server": "sql.contoso.com",
+    "database": "warehouse",
+    "auth": "sql",
+    "user": "${CONTOSO_READER}",
+    "password": "${CONTOSO_READER_PASSWORD}",
+    "write": {"user": "${CONTOSO_WRITER}", "password": "${CONTOSO_WRITER_PASSWORD}"},
+}
+LOGINS = {"CONTOSO_READER": "reader", "CONTOSO_READER_PASSWORD": "r", "CONTOSO_WRITER": "writer", "CONTOSO_WRITER_PASSWORD": "p${x}"}
+
+
+def test_a_sql_destination_resolves_its_write_login_once_from_the_callers_environ() -> None:
+    env = Environment("dev", "environments.toml", sources={"warehouse": WAREHOUSE})
+    with open_destination(env, "warehouse", environ=LOGINS) as database:
+        assert isinstance(database, MssqlDatabase)
+        assert database.write_config is not None
+        assert "UID=writer" in database.write_config.connection_string.get_secret_value()
+
+
+def test_a_sql_source_keeps_the_callers_environ_for_a_later_write() -> None:
+    env = Environment("dev", "environments.toml", sources={"warehouse": WAREHOUSE})
+    with open_sources(env, environ=LOGINS) as sources:
+        database = sources["warehouse"]
+        assert isinstance(database, MssqlDatabase)
+        assert (database.write_config, database.environ) == (None, LOGINS)
+
+
+def test_a_legacy_mssql_table_destination_leaves_its_table_and_mode_to_the_output() -> None:
+    login = "Server=sql.contoso.com;Database=warehouse;UID=${CONTOSO_WRITER};PWD=${CONTOSO_WRITER_PASSWORD}"
+    definition = {"kind": "mssql-table", "connection_string": login, "table": "staging.orders", "mode": "append"}
+    env = Environment("dev", "environments.toml", destinations={"orders": definition})
+    with open_destination(env, "orders", environ=LOGINS) as database:
+        assert isinstance(database, MssqlDatabase)
+        assert database.config.kind == "mssql"
+
+
+def test_a_file_destination_with_a_path_is_told_to_name_its_root() -> None:
+    env = Environment("dev", "environments.toml", destinations={"out": {"kind": "file", "path": "deliveries/{as_of_date}/{name}.parquet"}})
+    with pytest.raises(ValueError, match=r"destinations\.out\]: a file destination names the folder outputs are written under as root, not path"):
+        open_destination(env, "out")
+
+
+def test_open_loader_wires_the_environments_sources_folders_and_providers(tmp_path: Path) -> None:
+    (tmp_path / "things.csv").write_text("id\nA\n")
+    env = Environment("dev", "environments.toml", sources={"api": {"kind": "http", "url": "https://api.contoso.com", "retries": 2}}, data=(tmp_path,), provider="desk", providers={"other": "api"})
+    with open_loader(env, deadline_s=30) as loader:
+        assert (loader.policies["api"], loader.limits.keys(), loader.deadline_s) == (Policy(retries=2, sparse=True), {"api"}, 30)
+        assert (loader.default_provider, loader.providers) == ("desk", {"other": "api"})
+        assert loader.load(Dataset("things", Thing, source="api", query="/v1/things"))["id"].tolist() == ["A"]
+        api = loader.sources["api"]
+    assert isinstance(api, HttpSource)
+    assert api.client.is_closed
 
 
 def test_an_adapter_destination_may_be_a_plain_callable(adapters: Path) -> None:

@@ -1,11 +1,11 @@
 """Files: the `file` source, file writers, and `ParquetTable`, a table kept as one Parquet file.
 
 **Reading.** A `file` dataset's query is a path or URL, relative to the source's `root` where it has one, and
-`{as_of_date}` (or any bind) in it is filled from the run's binds, as `data/{as_of_date}/positions.csv`. A dated file
-that is not there is `NotReady` (exit 3): a feed that has not landed. `.parquet` reads as written; `.csv` reads every
-value as text (an empty field is null), so `001234` stays a string where the row says so; `.json` (a list of records)
-and `.jsonl` (a record per line) read numbers with a point as exact decimals. Every file answers with every row,
-whatever a call binds. A root on Azure Data Lake signs in as `credential_kind` says (see `fi_core.storage`).
+`{as_of_date}` (or any bind) in it is filled from the run's binds, as `data/{as_of_date}/positions.csv`. A file dated
+by one of `DATED_BINDS` that is not there is `NotReady` (exit 3): a feed that has not landed. `.parquet` reads as
+written; `.csv` reads every value as text (an empty field is null), so `001234` stays a string where the row says so;
+`.json` (a list of records) and `.jsonl` (a record per line) read numbers with a point as exact decimals, with a column
+for every key any record has. Every file answers with every row, whatever a call binds. A root on Azure Data Lake signs in as `credential_kind` says (see `fi_core.storage`).
 
 **Writing.** `write_file` writes a row's table as `.parquet`, `.csv`, `.json`, `.jsonl` or `.xlsx` (the `[excel]`
 extra), by the target's suffix, atomically. Excel keeps no zone, so a datetime is written as the wall time of its
@@ -19,13 +19,14 @@ atomic across them, so a framework writes its ledger last, and a crash re-applie
 import csv
 import io
 import json
+import string
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -34,16 +35,19 @@ import pyarrow as pa
 from pydantic import ConfigDict
 
 from fi_core import _arrow
+from fi_core.data._records import records_table
 from fi_core.data.dataset import Http
 from fi_core.data.row import Row, arrow_schema, columns
 from fi_core.data.source import Bind, SourceConfig
 from fi_core.data.table import DestColumn, TableSpec, Within
-from fi_core.errors import NotReady
+from fi_core.errors import InvalidData, NotReady
 from fi_core.storage import Root
 
 type CredentialKind = Literal["cli", "workload_identity"]
 SUFFIXES = (".parquet", ".csv", ".json", ".jsonl")
 """What a file source reads."""
+DATED_BINDS = frozenset({"as_of_date", "interval_start", "interval_end", "start", "end"})
+"""Binds that date a path: a missing file whose path names one is a feed that has not landed (`NotReady`)."""
 
 
 class FileConfig(SourceConfig):
@@ -68,9 +72,11 @@ class FileSource:
         try:
             return read_file(file)
         except OSError as error:
-            if "{as_of_date}" not in query or not _missing(file, error):
+            dated = [name for _, name, _, _ in string.Formatter().parse(query) if name in DATED_BINDS]
+            if not dated or not _missing(file, error):
                 raise
-            msg = f"{file.location} has not landed: the file for {binds.get('as_of_date')} is not there yet"
+            when = ", ".join(str(binds.get(name)) for name in dict.fromkeys(dated))
+            msg = f"{file.location} has not landed: the file for {when} is not there yet"
             raise NotReady(msg) from error
 
     def locate(self, path: str) -> Root:
@@ -107,7 +113,7 @@ def _records(found: object, file: Root) -> pa.Table:
     if not isinstance(found, list) or not all(isinstance(record, dict) for record in found):
         msg = f"{file.location} is not a list of records"
         raise ValueError(msg)
-    return pa.Table.from_pylist(found)
+    return records_table(cast("list[dict[str, object]]", found), what=file.location)
 
 
 def _missing(file: Root, error: OSError) -> bool:
@@ -128,9 +134,9 @@ def write_file(target: Root, table: pa.Table, row: type[Row]) -> None:
     elif name.endswith(".csv"):
         target.write_bytes(_csv(table))
     elif name.endswith(".jsonl"):
-        target.write_bytes("".join(json.dumps(record) + "\n" for record in _json_records(table)).encode())
+        target.write_bytes("".join(_json(record, target) + "\n" for record in _json_records(table)).encode())
     elif name.endswith(".json"):
-        target.write_bytes((json.dumps(_json_records(table), indent=2) + "\n").encode())
+        target.write_bytes((_json(_json_records(table), target, indent=2) + "\n").encode())
     elif name.endswith(".xlsx"):
         target.write_bytes(_xlsx(table, row))
     else:
@@ -156,6 +162,14 @@ def _csv(table: pa.Table) -> bytes:
     writer.writerow(table.column_names)
     writer.writerows([_text(value) for value in record.values()] for record in table.to_pylist())
     return out.getvalue().encode()
+
+
+def _json(value: object, target: Root, *, indent: int | None = None) -> str:
+    try:
+        return json.dumps(value, indent=indent, allow_nan=False)
+    except ValueError as error:  # NaN or infinity, which JSON has no token for
+        msg = f"{target.location}: a value JSON cannot carry: {error}"
+        raise InvalidData(msg) from error
 
 
 def _json_records(table: pa.Table) -> list[dict[str, object]]:

@@ -26,8 +26,6 @@ binds as a CLOB. A boolean binds as 0 or 1 where its column is a `NUMBER`. A tab
 BYTE)` columns describe their length in bytes; a `TIMESTAMP WITH LOCAL TIME ZONE` describes as its own type, which no
 kind of column takes, since its instants follow the session's zone. Writes are never retried."""
 
-# ruff: noqa: S608 -- statements name only identifiers `_sql.identifier` checked and a row's columns; every value is bound
-
 import logging
 import re
 import threading
@@ -251,8 +249,10 @@ class OracleDatabase:
 
     config: OracleConfig
     write_config: OracleConfig | None = None
-    """The login that writes, resolved; None: `config.write_login()` resolves it as a write begins."""
+    """The login that writes, resolved; None: `config.write_login(environ)` resolves it as a write begins."""
     connect: Callable[[OracleConfig], Connection] = connect_to
+    environ: Mapping[str, str] | None = None
+    """Where a write login's `${VAR}`s are looked up as a write begins; None: `os.environ`."""
 
     def fetch(self, query: str | Http, binds: Mapping[str, Bind], /) -> pa.Table:
         sql = _sql.statement(query)
@@ -278,7 +278,7 @@ class OracleDatabase:
 
     @contextmanager
     def writing(self) -> Generator[OracleWriter]:
-        login = self.write_config or self.config.write_login()
+        login = self.write_config or self.config.write_login(self.environ)
         with closing(self._open(login, access="write")) as connection:
             writer = OracleWriter(connection, login.max_rows)
             try:
@@ -575,7 +575,7 @@ def _column(row: Iterable[object]) -> DestColumn:
 
 
 @contextmanager
-def open_database(config: OracleConfig, *, write_config: OracleConfig | None = None) -> Generator[OracleDatabase]:
+def open_database(config: OracleConfig, *, write_config: OracleConfig | None = None, environ: Mapping[str, str] | None = None) -> Generator[OracleDatabase]:
     """An Oracle database, as `config` names it: a `Source` and a `Destination`. Opening it connects to nothing;
     each fetch, read-only transaction and write opens its own connection, and closes it."""
-    yield OracleDatabase(config, write_config)
+    yield OracleDatabase(config, write_config, environ=environ)

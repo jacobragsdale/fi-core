@@ -118,6 +118,13 @@ def test_required_vars_are_those_of_what_the_run_uses(*, read_only: bool, secret
     assert found == secrets
 
 
+def test_a_source_written_as_a_destination_asks_for_its_write_secrets() -> None:
+    plain, secrets = extract_required_vars([], ["warehouse"], env_sources=SOURCES)
+
+    assert plain == ["CONTOSO_DB_HOST", "FI_ENVIRONMENT", "FI_ENVIRONMENTS"]
+    assert secrets == ["CONTOSO_DB_PWD", "CONTOSO_DB_WRITE_PWD"]
+
+
 def test_a_manifest_is_written_whole_and_reads_back(tmp_path: Path) -> None:
     manifest = RepoManifest(framework="contoso-framework", framework_version="0.1.0", repo="contoso-models", jobs=())
 

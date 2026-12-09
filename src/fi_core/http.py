@@ -20,7 +20,7 @@ transport retries only a connection that failed to open (`retries=3`), which is 
 A `str` query is a GET of a path: `{bind}` in it is filled from the binds, and every bind it does not name is sent as a
 query parameter, a list repeating its name (`?ids=A&ids=B`). An `Http` query fills `{bind}` in its `path`, its `params`
 values and the strings of its `body`; a value that is only `{bind}` becomes the bind itself, so a list is sent as a JSON
-array or a repeated parameter. Numbers with a point arrive as exact `Decimal`s. Records become `pa.Table.from_pylist`:
+array or a repeated parameter. Numbers with a point arrive as exact `Decimal`s. Records become one Arrow table:
 a nested object is a struct column, which the loader flattens to dot-paths, and a key some records omit is null in
 them.
 
@@ -42,9 +42,11 @@ from itertools import batched
 from typing import Literal, cast
 
 import httpx
+import pandas as pd
 import pyarrow as pa
 from pydantic import ConfigDict, Field, HttpUrl
 
+from fi_core.data._records import records_table
 from fi_core.data.dataset import Cursor, Http, NextLink
 from fi_core.data.source import Bind, SourceConfig, TooManyRowsError, Transient
 from fi_core.errors import InvalidData, NotReady, RunError, Unavailable
@@ -193,15 +195,15 @@ class HttpSource:
         while True:
             page += 1
             response = self._call(spec.method, url, what=path, params=params, body=body, on_404=spec.on_404)
-            if response.status_code == 404:  # noqa: PLR2004 -- on_404 says this is no rows
-                return pa.table({})
+            if response.status_code == 404:  # noqa: PLR2004 -- on_404 says this page, and so any after it, has no rows
+                return records_table(records, what=path)
             payload = _json(response, what=path)
             records += _records(payload, spec.records_path, what=path)
             if len(records) > self.max_rows:
                 raise TooManyRowsError(path, self.max_rows)
             following = _at(payload, spec.paginate.path) if spec.paginate is not None else None
-            if following is None:
-                return _table(records, what=path)
+            if following is None or following == "":
+                return records_table(records, what=path)
             if page >= spec.max_pages:
                 msg = f"{path}: more than {spec.max_pages} pages, its max_pages: is a filter missing, or does the limit need raising?"
                 raise InvalidData(msg)
@@ -284,11 +286,18 @@ def _param(value: Bind) -> str | list[str]:
 
 
 def _dumps(body: object) -> bytes:
-    return json.dumps(body, default=_json_default, separators=(",", ":")).encode()
+    try:
+        return json.dumps(body, default=_json_default, separators=(",", ":"), allow_nan=False).encode()
+    except ValueError as error:  # NaN or infinity, which JSON has no token for
+        msg = f"a body to send holds a number JSON cannot carry: {error}"
+        raise InvalidData(msg) from error
 
 
 def _json_default(value: object) -> object:
-    """A decimal as text, so no reader rounds it; a date or datetime as ISO 8601."""
+    """A decimal as text, so no reader rounds it; a date or datetime as ISO 8601. `NaT` is refused, not sent as text."""
+    if value is pd.NaT:
+        msg = "a body to send holds NaT, a missing datetime: send None for null"
+        raise InvalidData(msg)
     if isinstance(value, Decimal):
         return str(value)
     if isinstance(value, date):
@@ -332,41 +341,6 @@ def _records(payload: object, records_path: str | None, *, what: str) -> list[di
         msg = f"{what}: records {bad[:3]} are not JSON objects"
         raise InvalidData(msg)
     return [cast("dict[str, object]", item) for item in items]
-
-
-def _table(records: list[dict[str, object]], *, what: str) -> pa.Table:
-    """Records as Arrow, with a column for every key any record has: null where a record omits it."""
-    names = dict.fromkeys(name for record in records for name in record)
-    return pa.table({name: _column([record.get(name) for record in records], name, what=what) for name in names})
-
-
-def _column(values: list[object], name: str, *, what: str) -> pa.Array:
-    try:
-        return pa.array(values)
-    except pa.ArrowInvalid, pa.ArrowTypeError:
-        pass
-    try:  # JSON writes a whole price as 99 among prices as 1.2345: one decimal column, not a clash
-        return pa.array(_unified(values))
-    except (pa.ArrowInvalid, pa.ArrowTypeError) as error:
-        msg = f"{what}: field {name!r} holds values of more than one type: {error}"
-        raise InvalidData(msg) from error
-
-
-def _unified(values: Sequence[object]) -> list[object]:
-    """`values` with each whole number a `Decimal` where others beside it, at the same path, are decimals."""
-    present = [value for value in values if value is not None]
-    if present and all(isinstance(value, dict) for value in present):
-        mappings = cast("Sequence[dict[str, object] | None]", values)
-        keys = dict.fromkeys(key for mapping in mappings if mapping is not None for key in mapping)
-        columns = {key: _unified([mapping.get(key) if mapping is not None else None for mapping in mappings]) for key in keys}
-        return [None if mapping is None else {key: columns[key][index] for key in keys} for index, mapping in enumerate(mappings)]
-    if present and all(isinstance(value, list) for value in present):
-        lists = cast("Sequence[list[object] | None]", values)
-        flat = iter(_unified([item for items in lists if items is not None for item in items]))
-        return [None if items is None else [next(flat) for _ in items] for items in lists]
-    if any(isinstance(value, Decimal) for value in present):
-        return [Decimal(value) if isinstance(value, int) and not isinstance(value, bool) else value for value in values]
-    return list(values)
 
 
 @dataclass(frozen=True)

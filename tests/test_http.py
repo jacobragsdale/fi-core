@@ -8,9 +8,10 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from email.utils import format_datetime
-from typing import Annotated, cast
+from typing import Annotated, Literal, cast
 
 import httpx
+import pandas as pd
 import pyarrow as pa
 import pytest
 
@@ -376,6 +377,19 @@ def test_a_failure_on_a_later_page_is_classified_too(server: Server, source: Htt
         source.fetch(Http("/v1/items", records_path="items", paginate=Cursor("after", "next")), {})
 
 
+def test_a_404_on_a_later_page_keeps_the_rows_already_read_under_on_404_empty(server: Server, source: HttpSource) -> None:
+    server.replies = [replying(body={"items": [{"id": "A"}, {"id": "B"}], "next": "c"}), replying(404, text="no such page")]
+    table = source.fetch(Http("/v1/items", records_path="items", paginate=Cursor("after", "next"), on_404="empty"), {})
+    assert table["id"].to_pylist() == ["A", "B"]
+
+
+def test_an_empty_cursor_ends_the_pages(server: Server, source: HttpSource) -> None:
+    server.replies = [replying(body={"items": [{"id": "A"}], "next": ""})]
+    table = source.fetch(Http("/v1/items", records_path="items", paginate=Cursor("after", "next")), {})
+    assert table["id"].to_pylist() == ["A"]
+    assert len(server.seen) == 1
+
+
 # HttpSource with the loader
 
 
@@ -422,6 +436,29 @@ def test_a_fetch_function_reads_through_the_source_as_its_http_client(server: Se
     assert frame["close"].tolist() == [Decimal("1.5000")]
     assert server.bodies() == [{"asOf": "2026-12-01"}]
     assert source.client is not None
+
+
+@pytest.mark.parametrize(("empty", "rows"), [("allow", 0), ("not_ready", None)])
+@pytest.mark.parametrize("reply", [replying(body=[]), replying(404, text="none")])
+def test_an_empty_reply_to_a_sparse_load_follows_the_datasets_empty_rule(server: Server, source: HttpSource, reply: Reply, empty: Literal["allow", "not_ready"], rows: int | None) -> None:
+    server.replies = [reply]
+    prices = Dataset("prices", Price, source="api", query=Http("/v1/prices", on_404="empty"), empty=empty)
+    loader = Loader({"api": source}, policies={"api": Policy(sparse=True)})
+    if rows is None:
+        with pytest.raises(NotReady):
+            loader.load(prices)
+    else:
+        assert len(loader.load(prices)) == rows
+
+
+def test_a_fetch_functions_records_have_a_column_for_a_key_the_first_omits(server: Server, source: HttpSource) -> None:
+    def fetch(_: FetchContext) -> list[dict[str, object]]:
+        return [{"item_id": "A", "close": "1.5"}, {"item_id": "B", "close": "2", "venue": "X"}]
+
+    prices = Dataset("prices", Price, source="api", query=fetch)
+    frame = Loader({"api": source}, policies={"api": Policy(sparse=True)}).load(prices)
+    assert (frame["venue"].isna().tolist(), frame["venue"].iloc[1]) == ([True, False], "X")
+    assert server.seen == []
 
 
 def test_get_through_the_source_is_classified(server: Server, source: HttpSource) -> None:
@@ -538,6 +575,13 @@ def test_a_poster_says_how_many_requests_landed_before_one_failed(server: Server
     with pytest.raises(InvalidData) as caught:
         poster(client, waits, idempotent=False, batch_size=2).send(RECORDS)
     assert "1 of 2 requests to /v1/orders had already been sent" in caught.value.__notes__
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), pd.NaT])
+def test_poster_refuses_a_value_json_cannot_carry_and_sends_nothing(server: Server, client: httpx.Client, waits: list[float], value: object) -> None:
+    with pytest.raises(InvalidData):
+        poster(client, waits, idempotent=True).send([{"id": "A", "value": value}])
+    assert server.seen == []
 
 
 def test_poster_requires_idempotent_to_be_said(client: httpx.Client) -> None:

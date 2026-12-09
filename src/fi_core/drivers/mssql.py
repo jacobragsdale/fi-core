@@ -33,8 +33,6 @@ create, shaped by `SELECT TOP 0 ... INTO` from the destination itself so it has 
 An upsert is an UPDATE then an INSERT of the keys still missing, never `MERGE`, whose history of defects in SQL Server
 is long; the INSERT holds `UPDLOCK, HOLDLOCK` on the keys it checks, so two writers never insert one key twice."""
 
-# ruff: noqa: S608 -- statements name only identifiers `_sql.identifier` checked and a row's columns; every value is bound
-
 import itertools
 import locale
 import logging
@@ -226,8 +224,10 @@ class MssqlDatabase:
 
     config: MssqlConfig
     write_config: MssqlConfig | None = None
-    """The login that writes, resolved; None: `config.write_login()` resolves it as a write begins."""
+    """The login that writes, resolved; None: `config.write_login(environ)` resolves it as a write begins."""
     connect: Connect = connect_to
+    environ: Mapping[str, str] | None = None
+    """Where a write login's `${VAR}`s are looked up as a write begins; None: `os.environ`."""
 
     def fetch(self, query: str | Http, binds: Mapping[str, Bind], /) -> pa.Table:
         sql = _sql.statement(query)
@@ -257,7 +257,7 @@ class MssqlDatabase:
 
     @contextmanager
     def writing(self) -> Generator[MssqlWriter]:
-        login = self.write_config or self.config.write_login()
+        login = self.write_config or self.config.write_login(self.environ)
         with closing(self._open(login, access="write")) as connection:
             writer = MssqlWriter(connection, login.max_rows)
             try:
@@ -587,7 +587,7 @@ def _sizes(kinds: Sequence[Kind], texts: Sequence[int], longest: Sequence[int]) 
 
 
 @contextmanager
-def open_database(config: MssqlConfig, *, write_config: MssqlConfig | None = None) -> Generator[MssqlDatabase]:
+def open_database(config: MssqlConfig, *, write_config: MssqlConfig | None = None, environ: Mapping[str, str] | None = None) -> Generator[MssqlDatabase]:
     """A SQL Server database, as `config` names it: a `Source` and a `Destination`. Opening it connects to nothing;
     each fetch, read-only transaction and write opens its own connection, and closes it."""
-    yield MssqlDatabase(config, write_config)
+    yield MssqlDatabase(config, write_config, environ=environ)

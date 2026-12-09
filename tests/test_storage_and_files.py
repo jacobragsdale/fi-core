@@ -16,7 +16,7 @@ from openpyxl import load_workbook
 
 from fi_core.data import Precision, Row, Zone, arrow_schema, conform
 from fi_core.data.dataset import Http
-from fi_core.errors import NotReady
+from fi_core.errors import InvalidData, NotReady
 from fi_core.files import FileSource, read_file, write_file
 from fi_core.storage import Root
 
@@ -121,6 +121,20 @@ def test_json_reads_numbers_with_a_point_as_exact_decimals(tmp_path: Path) -> No
     assert source.fetch("h.jsonl", {})["price"].to_pylist() == [Decimal("0.10"), Decimal("2.25")]
 
 
+@pytest.mark.parametrize(("name", "text"), [("h.json", '[{"id": "A"}, {"id": "B", "rating": "AA"}]'), ("h.jsonl", '{"id": "A"}\n{"id": "B", "rating": "AA"}\n')])
+def test_json_has_a_column_for_a_key_the_first_record_omits(tmp_path: Path, name: str, text: str) -> None:
+    (tmp_path / name).write_text(text)
+    assert FileSource(str(tmp_path)).fetch(name, {}).to_pylist() == [{"id": "A", "rating": None}, {"id": "B", "rating": "AA"}]
+
+
+def test_json_reads_a_whole_number_beside_decimals_as_a_decimal_and_refuses_a_clash(tmp_path: Path) -> None:
+    (tmp_path / "h.json").write_text('[{"price": 99}, {"price": 1.5}]')
+    (tmp_path / "bad.json").write_text('[{"price": 1}, {"price": "x"}]')
+    assert FileSource(str(tmp_path)).fetch("h.json", {})["price"].to_pylist() == [Decimal(99), Decimal("1.5")]
+    with pytest.raises(InvalidData, match="field 'price' holds values of more than one type"):
+        read_file(Root.at(tmp_path) / "bad.json")
+
+
 def test_json_that_is_not_a_list_of_records_is_refused(tmp_path: Path) -> None:
     (tmp_path / "h.json").write_text('{"price": 0.1}')
     with pytest.raises(ValueError, match="is not a list of records"):
@@ -147,6 +161,18 @@ def test_an_absolute_path_ignores_the_root(tmp_path: Path) -> None:
 def test_a_dated_file_that_has_not_landed_is_not_ready(tmp_path: Path) -> None:
     with pytest.raises(NotReady, match="has not landed: the file for 2026-01-02"):
         FileSource(str(tmp_path)).fetch("{as_of_date}/h.csv", {"as_of_date": date(2026, 1, 2)})
+
+
+@pytest.mark.parametrize("query", ["{interval_start}/h.csv", "{start:%Y%m%d}-{end:%Y%m%d}.csv", "{interval_end}.csv"])
+def test_a_file_dated_by_any_date_bind_that_has_not_landed_is_not_ready(tmp_path: Path, query: str) -> None:
+    binds = {"interval_start": date(2026, 1, 1), "interval_end": date(2026, 1, 2), "start": date(2026, 1, 1), "end": date(2026, 1, 2)}
+    with pytest.raises(NotReady, match="has not landed"):
+        FileSource(str(tmp_path)).fetch(query, binds)
+
+
+def test_a_missing_file_named_by_an_undated_bind_is_an_os_error(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        FileSource(str(tmp_path)).fetch("{desk}/h.csv", {"desk": "rates"})
 
 
 def test_a_missing_fixed_file_is_an_os_error(tmp_path: Path) -> None:
@@ -187,6 +213,17 @@ def test_write_file_round_trips_through_conform(tmp_path: Path, suffix: str) -> 
 def test_json_writes_decimals_as_text(tmp_path: Path) -> None:
     write_file(Root.at(tmp_path) / "h.json", holdings(), Holding)
     assert json.loads((tmp_path / "h.json").read_text()) == [{"security_id": "001234", "quantity": 5, "price": "0.100000", "day": "2026-01-02"}]
+
+
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_json_refuses_a_number_json_cannot_carry(tmp_path: Path, suffix: str, value: float) -> None:
+    class Measured(Row):
+        value: float
+
+    with pytest.raises(InvalidData, match="a value JSON cannot carry"):
+        write_file(Root.at(tmp_path) / f"m{suffix}", pa.table({"value": [1.0, value]}), Measured)
+    assert not (tmp_path / f"m{suffix}").exists()
 
 
 def test_csv_writes_nulls_empty_and_booleans_lower_case(tmp_path: Path) -> None:

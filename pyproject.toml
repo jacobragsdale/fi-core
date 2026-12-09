@@ -77,6 +77,8 @@ ignore = [
 "src/fi_core/storage.py" = ["TID251"]
 "src/fi_core/files.py" = ["TID251"]
 "src/fi_core/data/layers.py" = ["TID251"]
+# The drivers' statements name only identifiers `_sql.identifier` checked and a row's columns; every value is bound.
+"src/fi_core/drivers/*.py" = ["S608"]
 
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 # import-linter cannot see below `pyarrow` (grimp folds external packages to their top-level name), and
@@ -118,6 +120,7 @@ source_modules = [
     "fi_core.meta",
     "fi_core.diff",
     "fi_core._arrow",
+    "fi_core.data._records",
     "fi_core.data.schema",
     "fi_core.data.row",
     "fi_core.data.source",

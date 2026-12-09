@@ -32,6 +32,7 @@ import pyarrow as pa
 from pydantic import BaseModel, ConfigDict
 
 from fi_core import _arrow
+from fi_core.data._records import records_table
 from fi_core.data.dataset import Dataset, Http, HttpClient, Part, Provider, Query
 from fi_core.data.graph import checked
 from fi_core.data.layers import Layer, Patched, Patches, answering
@@ -380,7 +381,7 @@ class Loader:
                 if (timeout is not None or max_rows is not None) and isinstance(source, Limited):
                     source = source.limited(timeout_s=timeout, max_rows=max_rows)
                 try:
-                    table = _as_arrow(_call(source, spec.query, binds, spec.source))
+                    table = _as_arrow(_call(source, spec.query, binds, spec.source), what=_label(spec))
                     break
                 except Transient as error:
                     if attempt >= policy.retries:
@@ -426,13 +427,13 @@ def _call(source: Source, query: Query, binds: Mapping[str, Bind], name: str) ->
     return query(_Context(binds=MappingProxyType(dict(binds)), http=source))
 
 
-def _as_arrow(result: pa.Table | Columns | pd.DataFrame | list[dict[str, object]]) -> pa.Table:
+def _as_arrow(result: pa.Table | Columns | pd.DataFrame | list[dict[str, object]], *, what: str) -> pa.Table:
     if isinstance(result, pa.Table):
         return result
     if isinstance(result, pd.DataFrame):
         return pa.Table.from_pandas(result, preserve_index=False)
     if isinstance(result, list):
-        return pa.Table.from_pylist(result)
+        return records_table(result, what=what)
     return pa.Table.from_pydict(result)
 
 
@@ -444,6 +445,10 @@ def _flattened(table: pa.Table) -> pa.Table:
 
 
 def _with_absent_nulls(table: pa.Table, dataset: Dataset) -> pa.Table:
+    """A sparse source's reply with a null column for each nullable field its records omit. A reply with no columns is
+    no rows, left so, for the dataset's `empty` rule to judge."""
+    if not table.num_columns:
+        return table
     for name, info in dataset.row.model_fields.items():
         if name not in table.column_names and not info.is_required() and info.get_default() is None:
             table = table.append_column(name, pa.nulls(table.num_rows))

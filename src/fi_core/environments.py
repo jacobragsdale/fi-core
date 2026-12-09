@@ -37,8 +37,9 @@ from typing import Literal, cast, override
 from fi_job_contract.environments import FI_ENVIRONMENT_ENV, read_environment_section, resolve_environments_location, resolve_snapshot_root, substitute_env_vars
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError
 
-from fi_core.data.loader import Policy
-from fi_core.data.shadow import ShadowRoute
+from fi_core.data.layers import FolderLayer, Layer
+from fi_core.data.loader import Cache, Loader, Policy
+from fi_core.data.shadow import ShadowReport, ShadowRoute
 from fi_core.data.source import Source, SourceConfig
 from fi_core.files import CredentialKind, FileConfig, FileSource, ParquetDestination
 from fi_core.http import HttpConfig, HttpSource, open_client
@@ -51,6 +52,8 @@ WRITE = "write"
 PROD = "prod"
 """The environment `parquet-table` is refused in."""
 _MSSQL = frozenset({"mssql", "mssql-table"})
+_LEGACY_TABLE_KEYS = frozenset({"table", "mode"})
+"""What a legacy `mssql-table` destination says of its one table, not of the database."""
 
 
 @dataclass(frozen=True)
@@ -213,9 +216,10 @@ def _adapter(kind: str, values: Mapping[str, object], *, where: str) -> Abstract
     return opened if isinstance(opened, AbstractContextManager) else nullcontext(opened)
 
 
-def _driver(kind: str, values: Mapping[str, object], *, where: str) -> AbstractContextManager[object]:
+def _driver(kind: str, values: Mapping[str, object], *, where: str, environ: Mapping[str, str] | None, write: bool) -> AbstractContextManager[object]:
     """A database from `fi_core.drivers`, imported only now: its extra need not be installed for a run that does not
-    use it."""
+    use it. `values` has its `write` table as written; that table's `${VAR}`s are replaced once, from `environ`: now
+    for a destination (`write`), else as a write begins."""
     module_name = "mssql" if kind in _MSSQL else "oracle"
     try:
         module = importlib.import_module(f"fi_core.drivers.{module_name}")
@@ -223,8 +227,11 @@ def _driver(kind: str, values: Mapping[str, object], *, where: str) -> AbstractC
         msg = f"{where}: kind {kind!r} needs the {module_name} extra: install fi-core[{module_name}]"
         raise ImportError(msg) from error
     config_class, open_database = (getattr(module, attribute) for attribute in (f"{module_name.capitalize()}Config", "open_database"))
+    if kind == "mssql-table":  # legacy: its `table` and `mode` belong to the output, which reads them from the definition
+        values = {key: value for key, value in values.items() if key not in _LEGACY_TABLE_KEYS}
     config = _validated(config_class, {**values, "kind": module_name}, where=where)
-    return cast("AbstractContextManager[object]", open_database(config))
+    write_config = config.write_login(environ) if write else None
+    return cast("AbstractContextManager[object]", open_database(config, write_config=write_config, environ=environ))
 
 
 def _policy(definition: Mapping[str, object]) -> Policy:
@@ -281,6 +288,33 @@ def open_sources(environment: Environment | None, *, environ: Mapping[str, str] 
         yield OpenedSources(environment, stack, environ=environ)
 
 
+@contextmanager
+def open_loader(
+    environment: Environment | None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    layers: Sequence[Layer] = (),
+    deadline_s: float | None = None,
+    cache: Cache | None = None,
+    on_shadow: Callable[[ShadowReport], None] | None = None,
+) -> Generator[Loader]:
+    """A `Loader` over the environment's sources (`open_sources`), with their limits and policies, its data folders as
+    layers after `layers`, and its provider choices; the sources close when the block ends."""
+    with open_sources(environment, environ=environ) as sources:
+        folders = [FolderLayer(Root.at(folder)) for folder in environment.data] if environment is not None else []
+        yield Loader(
+            sources,
+            limits=sources.limits,
+            policies=sources.policies,
+            layers=[*layers, *folders],
+            default_provider=environment.provider if environment is not None else None,
+            providers=environment.providers if environment is not None else {},
+            deadline_s=deadline_s,
+            cache=cache,
+            on_shadow=on_shadow,
+        )
+
+
 def open_source(definition: Mapping[str, object], *, where: str, environ: Mapping[str, str] | None = None) -> AbstractContextManager[Source]:
     """A source from its definition, its `${VAR}` replaced except in its `write` table, as a context manager that closes
     it."""
@@ -293,7 +327,7 @@ def open_source(definition: Mapping[str, object], *, where: str, environ: Mappin
         case "http":
             return _http_source(_validated(HttpConfig, values, where=where))
         case "mssql" | "oracle":
-            return cast("AbstractContextManager[Source]", _driver(kind, values, where=where))
+            return cast("AbstractContextManager[Source]", _driver(kind, values, where=where, environ=environ, write=False))
         case _ if ":" in kind:
             return cast("AbstractContextManager[Source]", _adapter(kind, values, where=where))
         case _:
@@ -361,7 +395,8 @@ def open_destination(environment: Environment, name: str, *, environ: Mapping[st
     else:
         msg = f"destination {name!r} is not defined in {environment.file} [environments.{environment.name}]: define it under destinations"
         raise LookupError(msg)
-    values = _substitute(definition, where=where, environ=environ, skip_write=False)
+    sql = str(definition.get("kind")) in {*_MSSQL, "oracle"}
+    values = _substitute(definition, where=where, environ=environ, skip_write=sql)  # a SQL `write` table: by its driver, once
     kind = str(values.get("kind"))
     match kind:
         case "parquet-table":
@@ -370,6 +405,9 @@ def open_destination(environment: Environment, name: str, *, environ: Mapping[st
                 raise ValueError(msg)
             return nullcontext(ParquetDestination(Root.at(_validated(ParquetTableConfig, values, where=where).root)))
         case "file":
+            if "path" in values:
+                msg = f"{where}: a file destination names the folder outputs are written under as root, not path; each output names its own file"
+                raise ValueError(msg)
             files = _validated(FileDestinationConfig, values, where=where)
             return nullcontext(FileSource(credential_kind=files.credential_kind).locate(files.root))
         case "http":
@@ -379,7 +417,7 @@ def open_destination(environment: Environment, name: str, *, environ: Mapping[st
             _validated(_Destination, values, where=where)
             return nullcontext(NoopDestination(name))
         case _ if kind in _MSSQL or kind == "oracle":
-            return _driver(kind, values, where=where)
+            return _driver(kind, values, where=where, environ=environ, write=True)
         case _ if ":" in kind:
             return _adapter(kind, values, where=where)
         case _:

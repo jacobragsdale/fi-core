@@ -441,6 +441,16 @@ def test_a_write_connects_with_its_own_login() -> None:
     assert server.rolled_back
 
 
+def test_a_write_resolves_its_login_from_the_databases_environ() -> None:
+    server = Server()
+    login = config(write={"user": "${CONTOSO_WRITER}", "password": "${CONTOSO_WRITER_PASSWORD}"})
+
+    with MssqlDatabase(login, connect=server.connect, environ={"CONTOSO_WRITER": "writer", "CONTOSO_WRITER_PASSWORD": "w"}).writing():
+        pass
+
+    assert "UID=writer" in server.connects[0][0].connection_string.get_secret_value()
+
+
 def test_a_table_name_that_is_not_an_identifier_is_refused() -> None:
     with pytest.raises(ValueError, match="not a table name"):
         MssqlWriter(Connection(Server()), 10).table("prices; DROP TABLE x", Price)
