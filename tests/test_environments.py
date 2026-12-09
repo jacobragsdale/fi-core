@@ -1,0 +1,368 @@
+"""`fi_core.environments`: reading a section of the environments file, and opening its sources and destinations, with
+adapter classes written to `tmp_path` as a package's would be."""
+
+import json
+import textwrap
+from pathlib import Path
+
+import httpx
+import pyarrow as pa
+import pytest
+
+from fi_core.data import Row, ShadowRoute
+from fi_core.data.loader import Policy
+from fi_core.environments import Environment, NoopDestination, open_destination, open_source, open_sources, read, resolve_environment_selector
+from fi_core.files import FileSource, ParquetDestination
+from fi_core.http import HttpSource
+from fi_core.storage import Root
+
+ADAPTER = '''
+import json
+from contextlib import contextmanager
+from pathlib import Path
+
+
+def _log(config, event):
+    with Path(config["events"]).open("a") as events:
+        events.write(json.dumps({"event": event, "config": config}) + "\\n")
+
+
+class Adapter:
+    """What a package's adapter class looks like: `open(config)` yields what it opens, and closes it after."""
+
+    @classmethod
+    @contextmanager
+    def open(cls, config):
+        _log(config, "open")
+        yield cls()
+        _log(config, "close")
+
+    def fetch(self, query, binds, /):
+        return {"value": [query]}
+
+    @contextmanager
+    def read_only(self):
+        yield self
+
+
+def plain(config):
+    """An adapter that is a callable returning what it opens, with nothing to close."""
+    _log(config, "plain")
+    return {"opened": config["name"]}
+'''
+
+
+class Thing(Row):
+    id: str
+
+
+@pytest.fixture
+def adapters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """`contoso_adapters`, importable, and the file its adapters log to."""
+    package = tmp_path / "pkgs"
+    package.mkdir()
+    (package / "contoso_adapters.py").write_text(ADAPTER)
+    monkeypatch.syspath_prepend(str(package))
+    return tmp_path / "events.jsonl"
+
+
+def events(path: Path) -> list[dict[str, object]]:
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def environments(tmp_path: Path, text: str) -> Path:
+    path = tmp_path / "environments.toml"
+    path.write_text(textwrap.dedent(text))
+    return path
+
+
+# Reading
+
+
+def test_read_keeps_snapshot_root_as_written_and_resolves_it_later(tmp_path: Path) -> None:
+    path = environments(
+        tmp_path,
+        """
+        [environments.dev]
+        snapshot_root = "abfss://snapshots@${CONTOSO_ACCOUNT}.dfs.core.windows.net/runs"
+        """,
+    )
+    env = read(path, "dev")
+    assert env.snapshot_root == "abfss://snapshots@${CONTOSO_ACCOUNT}.dfs.core.windows.net/runs"
+    assert env.resolved_snapshot_root(environ={"CONTOSO_ACCOUNT": "contosodev"}) == "abfss://snapshots@contosodev.dfs.core.windows.net/runs"
+    assert env.resolved_snapshot_root(env_var_value="/override", environ={}) == "/override"
+    assert env.resolved_snapshot_root(explicit="/cli", env_var_value="/override", environ={}) == "/cli"
+    with pytest.raises(LookupError, match=r"\$\{CONTOSO_ACCOUNT\}"):
+        env.resolved_snapshot_root(environ={})
+
+
+def test_without_a_snapshot_root_the_fallback_answers(tmp_path: Path) -> None:
+    env = read(environments(tmp_path, "[environments.dev]\n"), "dev")
+    assert env.snapshot_root is None
+    assert env.resolved_snapshot_root(fallback="./snapshots", environ={}) == "./snapshots"
+
+
+def test_read_refuses_an_unknown_key(tmp_path: Path) -> None:
+    path = environments(tmp_path, '[environments.dev]\nproivders = { prices = "vendor" }\n')
+    with pytest.raises(ValueError, match=r"unknown keys \['proivders'\]"):
+        read(path, "dev")
+
+
+def test_read_refuses_a_missing_environment(tmp_path: Path) -> None:
+    with pytest.raises(LookupError, match="no environment 'prod'"):
+        read(environments(tmp_path, "[environments.dev]\n"), "prod")
+
+
+def test_read_keeps_sources_destinations_and_alerting_as_written(tmp_path: Path) -> None:
+    path = environments(
+        tmp_path,
+        """
+        [environments.dev.sources.api]
+        kind = "http"
+        url = "https://api.contoso.com"
+        headers = { X-Api-Key = "${CONTOSO_API_KEY}" }
+
+        [environments.dev.destinations.orders]
+        kind = "http"
+        url = "https://orders.contoso.com"
+
+        [environments.dev.alerting.notifiers.team]
+        kind = "slack"
+        webhook_url = "${CONTOSO_WEBHOOK}"
+        """,
+    )
+    env = read(path, "dev")
+    assert env.sources == {"api": {"kind": "http", "url": "https://api.contoso.com", "headers": {"X-Api-Key": "${CONTOSO_API_KEY}"}}}
+    assert env.destinations == {"orders": {"kind": "http", "url": "https://orders.contoso.com"}}
+    assert env.alerting == {"notifiers": {"team": {"kind": "slack", "webhook_url": "${CONTOSO_WEBHOOK}"}}}
+    assert env.file == str(path)
+    assert read(environments(tmp_path, "[environments.qa]\n"), "qa").alerting is None
+
+
+def test_read_refuses_a_source_named_file_and_a_bad_source_setting(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="always exists"):
+        read(environments(tmp_path, '[environments.dev.sources.file]\nkind = "file"\n'), "dev")
+    with pytest.raises(ValueError, match="max_concurrent"):
+        read(environments(tmp_path, '[environments.dev.sources.api]\nkind = "http"\nurl = "https://api.contoso.com"\nmax_concurrent = 0\n'), "dev")
+
+
+def test_data_folders_are_the_files_folders_and_must_exist(tmp_path: Path) -> None:
+    (tmp_path / "mock" / "warehouse").mkdir(parents=True)
+    absolute = tmp_path / "elsewhere"
+    absolute.mkdir()
+    env = read(environments(tmp_path, f'[environments.dev]\ndata = ["mock/warehouse", "{absolute.as_posix()}"]\n'), "dev")
+    assert env.data == (tmp_path / "mock" / "warehouse", absolute)
+    with pytest.raises(FileNotFoundError, match="data folder missing"):
+        read(environments(tmp_path, '[environments.dev]\ndata = ["missing"]\n'), "dev")
+
+
+def test_a_relative_location_is_read_against_relative_to(tmp_path: Path) -> None:
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "environments.toml").write_text('[environments.dev]\nprovider = "vendor"\n')
+    assert read("config/environments.toml", "dev", relative_to=tmp_path).provider == "vendor"
+
+
+def test_providers_are_names_or_shadow_routes(tmp_path: Path) -> None:
+    path = environments(
+        tmp_path,
+        """
+        [environments.dev]
+        provider = "vendor"
+
+        [environments.dev.providers]
+        prices = "warehouse"
+        quotes = { primary = "warehouse", shadow = "vendor" }
+        ratings = { primary = "warehouse", shadow = "vendor", tolerance = 0.5 }
+        rates = { primary = "warehouse", shadow = "vendor", tolerance = { rate = 0.001, spread = 1 } }
+        """,
+    )
+    env = read(path, "dev")
+    assert env.provider == "vendor"
+    assert env.providers == {
+        "prices": "warehouse",
+        "quotes": ShadowRoute("warehouse", "vendor"),
+        "ratings": ShadowRoute("warehouse", "vendor", 0.5),
+        "rates": ShadowRoute("warehouse", "vendor", {"rate": 0.001, "spread": 1.0}),
+    }
+
+
+@pytest.mark.parametrize(
+    ("spec", "error", "message"),
+    [
+        ('""', TypeError, "a provider's name"),
+        ("3", TypeError, "a provider's name"),
+        ('{ primary = "a" }', TypeError, "names its primary and shadow"),
+        ('{ primary = "a", shadow = "b", weight = 1 }', ValueError, r"unknown keys \['weight'\]"),
+        ('{ primary = "a", shadow = "a" }', ValueError, "two different provider names"),
+        ('{ primary = "a", shadow = "b", tolerance = "big" }', TypeError, "tolerance is a number"),
+        ('{ primary = "a", shadow = "b", tolerance = { x = true } }', TypeError, "tolerance is a number"),
+        ('{ primary = "a", shadow = "b", tolerance = -1 }', ValueError, "finite and >= 0"),
+    ],
+)
+def test_a_bad_provider_route_fails_naming_it(tmp_path: Path, spec: str, error: type[Exception], message: str) -> None:
+    path = environments(tmp_path, f"[environments.dev.providers]\nprices = {spec}\n")
+    with pytest.raises(error, match=message) as caught:
+        read(path, "dev")
+    assert "providers.prices" in str(caught.value)
+
+
+# Choosing the file and section
+
+
+def test_the_selector_prefers_what_is_given_then_fi_variables_then_a_frameworks() -> None:
+    environ = {"FI_ENVIRONMENTS": "fi.toml", "CONTOSO_ENVIRONMENTS": "framework.toml", "FI_ENVIRONMENT": "qa", "CONTOSO_ENVIRONMENT": "dev"}
+
+    def select(location: str | None = None, environment: str | None = None, *, environ: dict[str, str]) -> tuple[str | None, str | None]:
+        return resolve_environment_selector(location, environment, location_vars=("CONTOSO_ENVIRONMENTS",), environment_vars=("CONTOSO_ENVIRONMENT",), environ=environ)
+
+    assert select("given.toml", " prod ", environ=environ) == ("given.toml", "prod")
+    assert select(environ=environ) == ("fi.toml", "qa")
+    framework_only = {"CONTOSO_ENVIRONMENTS": "framework.toml", "CONTOSO_ENVIRONMENT": "dev", "FI_ENVIRONMENTS": " ", "FI_ENVIRONMENT": ""}
+    assert select(environ=framework_only) == ("framework.toml", "dev")
+    assert resolve_environment_selector(environ=framework_only) == (None, None)
+    assert resolve_environment_selector("  ", "  ", environ={}) == (None, None)
+
+
+# Sources
+
+
+def test_without_an_environment_only_files_are_sources(tmp_path: Path) -> None:
+    (tmp_path / "things.csv").write_text("id\nA\n")
+    with open_sources(None) as sources:
+        assert list(sources) == ["file"]
+        assert "file" in sources
+        assert "api" not in sources
+        assert isinstance(sources["file"], FileSource)
+        assert sources["file"].fetch(str(tmp_path / "things.csv"), {}).to_pylist() == [{"id": "A"}]
+        assert sources.policies == {"file": Policy(whole=True)}
+        with pytest.raises(KeyError):
+            sources["api"]
+
+
+def test_sources_open_on_first_use_with_their_variables_replaced(tmp_path: Path) -> None:
+    env = Environment(
+        "dev",
+        "environments.toml",
+        sources={
+            "api": {"kind": "http", "url": "https://${CONTOSO_HOST}", "headers": {"X-Api-Key": "${CONTOSO_API_KEY}"}, "max_concurrent": 2, "retries": 5, "batch_size": 50},
+            "files": {"kind": "file", "root": str(tmp_path)},
+            "unused": {"kind": "http", "url": "https://${NOT_SET}"},
+        },
+    )
+    with open_sources(env, environ={"CONTOSO_HOST": "api.contoso.com", "CONTOSO_API_KEY": "contoso-key"}) as sources:
+        assert list(sources) == ["file", "api", "files", "unused"]
+        assert len(sources) == 4
+        api = sources["api"]
+        assert isinstance(api, HttpSource)
+        assert sources["api"] is api
+        assert str(api.client.base_url) == "https://api.contoso.com/"
+        assert api.client.headers["X-Api-Key"] == "contoso-key"
+        assert sources.policies["api"] == Policy(retries=5, batch_size=50, sparse=True)
+        assert sources.policies["files"] == Policy(retries=2, batch_size=1000, whole=True)
+        assert sources.limits["api"]._value == 2  # noqa: SLF001 -- the semaphore's count
+        assert sources["files"] == FileSource(str(tmp_path))
+        with pytest.raises(LookupError, match=r"sources\.unused\].*\$\{NOT_SET\}"):
+            sources["unused"]
+    assert api.client.is_closed
+
+
+def test_an_unknown_source_kind_fails(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="is not a source"):
+        open_source({"kind": "ftp"}, where="sources.x")
+    with pytest.raises(ValueError, match="url"):
+        open_source({"kind": "http"}, where="sources.x")
+    del tmp_path
+
+
+def test_an_adapter_source_is_entered_once_and_closed_with_the_others_with_its_write_table_as_written(adapters: Path) -> None:
+    definition = {"kind": "contoso_adapters:Adapter", "events": str(adapters), "user": "${CONTOSO_READER}", "write": {"user": "${CONTOSO_WRITER}"}}
+    env = Environment("dev", "environments.toml", sources={"vendor": definition})
+    with open_sources(env, environ={"CONTOSO_READER": "reader"}) as sources:
+        assert events(adapters) == []
+        first = sources["vendor"]
+        assert sources["vendor"] is first
+        assert first.fetch("q", {}) == {"value": ["q"]}
+        (opened,) = events(adapters)
+        assert opened["config"] == {"kind": "contoso_adapters:Adapter", "events": str(adapters), "user": "reader", "write": {"user": "${CONTOSO_WRITER}"}}
+    assert [event["event"] for event in events(adapters)] == ["open", "close"]
+
+
+def test_an_adapter_kind_that_names_nothing_fails(adapters: Path) -> None:
+    with pytest.raises(LookupError, match="names nothing"):
+        open_source({"kind": "contoso_adapters:Missing"}, where="sources.x")
+    with pytest.raises(LookupError, match="names nothing"):
+        open_source({"kind": "contoso_missing_package:Adapter"}, where="sources.x")
+    del adapters
+
+
+# Destinations
+
+
+def table_destination(name: str, root: Path) -> Environment:
+    return Environment(name, "environments.toml", destinations={"tables": {"kind": "parquet-table", "root": str(root)}})
+
+
+@pytest.mark.parametrize("name", ["dev", "qa"])
+def test_parquet_table_writes_in_dev_and_qa(tmp_path: Path, name: str) -> None:
+    with open_destination(table_destination(name, tmp_path), "tables") as destination:
+        assert isinstance(destination, ParquetDestination)
+        with destination.writing() as writer:
+            writer.table("things", Thing, key=("id",)).insert(pa.table({"id": ["A"]}))
+            writer.commit()
+    assert Root.at(tmp_path / "things.parquet").read_arrow_table().to_pylist() == [{"id": "A"}]
+
+
+def test_parquet_table_is_refused_in_prod(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="refused in prod"):
+        open_destination(table_destination("prod", tmp_path), "tables")
+
+
+def test_noop_is_an_explicit_skip() -> None:
+    env = Environment("qa", "environments.toml", destinations={"orders": {"kind": "noop"}})
+    with open_destination(env, "orders") as destination:
+        assert destination == NoopDestination("orders")
+    with pytest.raises(ValueError, match="Extra inputs"):
+        open_destination(Environment("qa", "environments.toml", destinations={"orders": {"kind": "noop", "url": "x"}}), "orders")
+
+
+def test_a_file_destination_is_its_root(tmp_path: Path) -> None:
+    env = Environment("dev", "environments.toml", destinations={"out": {"kind": "file", "root": "${CONTOSO_OUT}"}})
+    with open_destination(env, "out", environ={"CONTOSO_OUT": str(tmp_path)}) as destination:
+        assert destination == Root.at(tmp_path)
+
+
+def test_an_http_destination_is_a_client_closed_with_the_block() -> None:
+    env = Environment(
+        "dev", "environments.toml", destinations={"orders": {"kind": "http", "url": "https://orders.contoso.com", "headers": {"Authorization": "Bearer ${CONTOSO_TOKEN}"}, "timeout_s": 9}}
+    )
+    with open_destination(env, "orders", environ={"CONTOSO_TOKEN": "t"}) as client:
+        assert isinstance(client, httpx.Client)
+        assert (str(client.base_url), client.headers["Authorization"], client.timeout.read) == ("https://orders.contoso.com/", "Bearer t", 9.0)
+    assert client.is_closed
+
+
+def test_a_source_opened_as_a_destination_needs_its_write_variables(adapters: Path) -> None:
+    definition = {"kind": "contoso_adapters:Adapter", "events": str(adapters), "user": "${CONTOSO_READER}", "write": {"user": "${CONTOSO_WRITER}", "password": "${CONTOSO_WRITER_PASSWORD}"}}
+    env = Environment("dev", "environments.toml", sources={"warehouse": definition})
+    with pytest.raises(LookupError, match=r"sources\.warehouse\] needs \$\{CONTOSO_WRITER\}, \$\{CONTOSO_WRITER_PASSWORD\}"):
+        open_destination(env, "warehouse", environ={"CONTOSO_READER": "reader"})
+    with open_destination(env, "warehouse", environ={"CONTOSO_READER": "reader", "CONTOSO_WRITER": "writer", "CONTOSO_WRITER_PASSWORD": "pw"}):
+        pass
+    opened, closed = events(adapters)
+    assert opened["config"] == {"kind": "contoso_adapters:Adapter", "events": str(adapters), "user": "reader", "write": {"user": "writer", "password": "pw"}}
+    assert closed["event"] == "close"
+
+
+def test_an_adapter_destination_may_be_a_plain_callable(adapters: Path) -> None:
+    env = Environment("dev", "environments.toml", destinations={"custom": {"kind": "contoso_adapters:plain", "events": str(adapters), "name": "custom"}})
+    with open_destination(env, "custom") as destination:
+        assert destination == {"opened": "custom"}
+    assert [event["event"] for event in events(adapters)] == ["plain"]
+
+
+def test_a_destination_is_looked_up_by_name() -> None:
+    env = Environment("dev", "environments.toml", destinations={"x": {"kind": "smtp"}})
+    with pytest.raises(LookupError, match="destination 'orders' is not defined"):
+        open_destination(env, "orders")
+    with pytest.raises(ValueError, match="is not a destination"):
+        open_destination(env, "x")

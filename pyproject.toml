@@ -126,8 +126,9 @@ source_modules = [
     "fi_core.data.shadow",
     "fi_core.data.table",
 ]
-# PORT: add "fi_core.http" and "fi_core.environments" here once they exist (import-linter refuses a missing module).
 forbidden_modules = [
+    "fi_core.http",
+    "fi_core.environments",
     "fi_core.data.loader",
     "fi_core.data.layers",
     "fi_core.storage",
@@ -147,8 +148,9 @@ name = "The package roots export pure names only: importing fi_core or fi_core.d
 type = "forbidden"
 as_packages = false  # the roots themselves, not the I/O modules they contain
 source_modules = ["fi_core", "fi_core.data"]
-# PORT: add "fi_core.http" and "fi_core.environments" here once they exist (import-linter refuses a missing module).
 forbidden_modules = [
+    "fi_core.http",
+    "fi_core.environments",
     "fi_core.data.loader",
     "fi_core.data.layers",
     "fi_core.storage",
