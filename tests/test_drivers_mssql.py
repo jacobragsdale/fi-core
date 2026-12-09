@@ -485,9 +485,28 @@ def test_an_insert_binds_instants_as_wall_times_in_their_zone_and_literals_as_te
     assert table(server).insert(prices({"side": "ask"})) == 1
 
     statement, rows = server.log[0]
-    assert statement == "INSERT INTO dbo.prices (day, security_id, price, side, stamped, note) VALUES (?, ?, ?, ?, ?, ?)"
+    assert statement == "INSERT INTO dbo.prices ([day], [security_id], [price], [side], [stamped], [note]) VALUES (?, ?, ?, ?, ?, ?)"
     assert rows == [(date(2026, 1, 2), "XS1", "101.5000", "ask", wall(2026, 1, 2, 10), None)]  # 15:00 UTC is 10:00 in New York
 
+
+class Bar(Row):
+    date: date
+    close: float
+    level: int
+
+
+def test_a_column_named_by_a_keyword_is_quoted_in_every_statement() -> None:
+    server = Server(counted=[1], touched={"UPDATE": 1, "INSERT INTO dbo.bars": 0})
+    rows, _ = conform(pa.table({"date": [date(2026, 1, 2)], "close": [101.5], "level": [1]}), Bar, name="bars")
+    bars = MssqlWriter(Connection(server), 1_000).table("dbo.bars", Bar, ("date",))
+
+    bars.upsert(rows)
+
+    statements = server.statements()
+    assert statements[0] == "SELECT TOP 0 [date], [close], [level] INTO #job_stage FROM dbo.bars"
+    assert statements[1].startswith("INSERT INTO #job_stage ([date], [close], [level]) VALUES")
+    assert statements[3].startswith("UPDATE t SET t.[close] = s.[close], t.[level] = s.[level] FROM dbo.bars AS t INNER JOIN #job_stage AS s ON t.[date] = s.[date]")
+    assert statements[4].startswith("INSERT INTO dbo.bars ([date], [close], [level]) SELECT s.[date], s.[close], s.[level] FROM #job_stage")
 
 def test_an_insert_the_server_counts_short_fails() -> None:
     with pytest.raises(RunError, match="wrote 1 rows, and was given 2"):
@@ -504,11 +523,11 @@ def test_an_upsert_stages_counts_updates_then_inserts_the_missing_keys_under_a_r
     assert table(server).upsert(prices({}, {"security_id": "XS2"})) == 2
 
     statements = server.statements()
-    assert statements[0] == "SELECT TOP 0 day, security_id, price, side, stamped, note INTO #job_stage FROM dbo.prices"
+    assert statements[0] == "SELECT TOP 0 [day], [security_id], [price], [side], [stamped], [note] INTO #job_stage FROM dbo.prices"
     assert statements[1].startswith("INSERT INTO #job_stage (")
     assert statements[2] == "SELECT COUNT_BIG(*) FROM #job_stage"
-    assert statements[3].startswith("UPDATE t SET t.price = s.price, t.side = s.side, t.stamped = s.stamped, t.note = s.note FROM dbo.prices AS t INNER JOIN #job_stage AS s")
-    assert "WITH (UPDLOCK, HOLDLOCK) WHERE t.day = s.day AND t.security_id = s.security_id" in statements[4]
+    assert statements[3].startswith("UPDATE t SET t.[price] = s.[price], t.[side] = s.[side], t.[stamped] = s.[stamped], t.[note] = s.[note] FROM dbo.prices AS t INNER JOIN #job_stage AS s")
+    assert "WITH (UPDLOCK, HOLDLOCK) WHERE t.[day] = s.[day] AND t.[security_id] = s.[security_id]" in statements[4]
     assert statements[5] == "DROP TABLE #job_stage"
 
 
@@ -545,7 +564,7 @@ def test_a_delete_within_binds_its_bounds_as_wall_times_and_by_values_through_a_
     assert table(server).delete(within=within, matching=matching) == 4
 
     statement, binds = next(item for item in server.log if item[0].startswith("DELETE"))
-    assert statement == ("DELETE t FROM dbo.prices AS t WHERE t.stamped >= ? AND t.stamped < ? AND EXISTS (SELECT 1 FROM #job_match AS m WHERE t.security_id = m.security_id)")
+    assert statement == ("DELETE t FROM dbo.prices AS t WHERE t.[stamped] >= ? AND t.[stamped] < ? AND EXISTS (SELECT 1 FROM #job_match AS m WHERE t.[security_id] = m.[security_id])")
     assert binds == (wall(2026, 1, 2), wall(2026, 1, 3))  # midnight in New York
     assert server.statements()[-1] == "DROP TABLE #job_match"
 
@@ -578,7 +597,7 @@ def test_locked_rows_are_read_under_a_range_lock_and_as_the_row() -> None:
     found = table(server).locked(security_id="XS1", note=None)
 
     statement, binds = server.log[0]
-    assert statement == "SELECT day, security_id, price, side, stamped, note FROM dbo.prices WITH (UPDLOCK, HOLDLOCK) WHERE security_id = ? AND note IS NULL"
+    assert statement == "SELECT [day], [security_id], [price], [side], [stamped], [note] FROM dbo.prices WITH (UPDLOCK, HOLDLOCK) WHERE [security_id] = ? AND [note] IS NULL"
     assert binds == ("XS1",)
     assert found.to_pylist()[0]["stamped"] == datetime(2026, 1, 2, 15, tzinfo=UTC)
 
