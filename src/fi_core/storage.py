@@ -15,6 +15,7 @@ hold a secret. A container's root is never created: a role scoped to the contain
 import logging
 import os
 import socket
+import time
 import uuid
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
@@ -154,11 +155,16 @@ def _create(lock: Root, holder: str) -> None:
 
 
 def _holder(lock: Root) -> str:
-    """Who holds `lock`, as its file says, as far as it can be read."""
-    try:
-        return lock.read_bytes().decode(errors="replace").strip() or "an unknown process"
-    except OSError:
-        return "an unknown process"
+    """Who holds `lock`, as its file says, as far as it can be read. A second process can arrive between `O_EXCL`
+    creation and the holder write, so an empty file gets a brief retry."""
+    for _ in range(5):
+        try:
+            if text := lock.read_bytes().decode(errors="replace").strip():
+                return text
+        except OSError:
+            return "an unknown process"
+        time.sleep(0.01)
+    return "an unknown process"
 
 
 @contextmanager
