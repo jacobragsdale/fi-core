@@ -3,6 +3,7 @@ writers."""
 
 import io
 import json
+import os
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Annotated
 
 import pandas as pd
 import pyarrow as pa
+import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import pytest
 from openpyxl import load_workbook
@@ -18,7 +20,7 @@ from fi_core.data import Precision, Row, Zone, arrow_schema, conform
 from fi_core.data.dataset import Http
 from fi_core.errors import InvalidData, NotReady
 from fi_core.files import FileSource, read_file, write_file
-from fi_core.storage import Root
+from fi_core.storage import Root, held
 
 # Root
 
@@ -73,6 +75,47 @@ def test_delete_and_move(tmp_path: Path) -> None:
     (root / "d").make_dir()
     (root / "d").delete_dir()
     assert root.children() == []
+
+
+def test_a_held_lock_names_its_holder_and_is_gone_after_the_block(tmp_path: Path) -> None:
+    lock = Root.at(tmp_path / "run" / "publish.lock")
+
+    with held(lock):
+        assert f"pid {os.getpid()}" in lock.read_bytes().decode()
+
+    assert not lock.exists()
+
+
+def test_a_second_holder_is_refused_naming_the_first_and_the_file_and_leaves_the_lock_held(tmp_path: Path) -> None:
+    lock = Root.at(tmp_path / "publish.lock")
+
+    with held(lock):
+        with pytest.raises(FileExistsError, match=rf"is held by host .+, pid {os.getpid()}, since .+: check that process, and delete the file if it is gone") as refused, held(lock):
+            pytest.fail("a held lock was taken twice")
+        assert str(refused.value).startswith(lock.location)
+        assert lock.exists()
+
+    assert not lock.exists()
+
+
+def test_a_lock_is_released_when_its_block_raises(tmp_path: Path) -> None:
+    lock = Root.at(tmp_path / "publish.lock")
+
+    with pytest.raises(LookupError), held(lock):
+        raise LookupError
+
+    assert not lock.exists()
+
+
+def test_a_lock_on_a_root_without_exclusive_create_checks_then_writes(tmp_path: Path) -> None:
+    lock = Root(pafs.SubTreeFileSystem(tmp_path.as_posix(), pafs.LocalFileSystem()), "runs/publish.lock", "abfs://contoso/runs/publish.lock")
+
+    with held(lock):
+        assert (tmp_path / "runs" / "publish.lock").read_text(encoding="utf-8").startswith("host ")
+        with pytest.raises(FileExistsError, match=r"^abfs://contoso/runs/publish\.lock is held by host "), held(lock):
+            pass
+
+    assert not lock.exists()
 
 
 @pytest.mark.parametrize("url", ["abfs://container@account/runs", "abfss://container@account/runs?credential_kind=cli"])
