@@ -3,24 +3,25 @@
 
 **The client.** `open_client` sets a deadline on every call, logs each call as an `http` record (`method`, `url`,
 `status`, `ms`), and raises `httpx.HTTPStatusError` on any 4xx or 5xx reply, with the server's reply as a note. Its
-transport retries only a connection that failed to open (`retries=3`), which is safe for a POST.
+transport retries only a connection that failed to open (`retries=3`), which is safe for a POST. A source's client
+retries nothing (`fi_core.environments` gives it `httpx.HTTPTransport()`): the loader's is the one retry loop.
 
 **Reading.** `HttpSource` never retries a read: it classifies each failure and the loader retries, within its deadline.
 
 | Failure | Raises |
 |---|---|
 | connection failed, timed out | `Transient` |
-| 429 | `Transient`, waiting `Retry-After` (seconds or an HTTP date) |
+| 429 | `Transient`, waiting at least `Retry-After` (seconds or an HTTP date) |
 | 500, 502, 503, 504 | `Transient` |
 | 401, 403 | `RunError` (exit 1): the sign-in is wrong |
-| 404 | as `Http.on_404` says: `NotReady` (exit 3), no rows, or `InvalidData` (exit 5) |
+| 404 | on the first page, as `Http.on_404` says: `NotReady` (exit 3), no rows, or `InvalidData` (exit 5); on a later page, `InvalidData` |
 | any other 4xx, a reply that is not records | `InvalidData` (exit 5) |
 | any other 5xx | `RunError` (exit 1) |
 
-A `str` query is a GET of a path: `{bind}` in it is filled from the binds, and every bind it does not name is sent as a
-query parameter, a list repeating its name (`?ids=A&ids=B`). An `Http` query fills `{bind}` in its `path`, its `params`
-values and the strings of its `body`; a value that is only `{bind}` becomes the bind itself, so a list is sent as a JSON
-array or a repeated parameter. Numbers with a point arrive as exact `Decimal`s. Records become one Arrow table:
+A `str` query is a GET of a path, its `{bind}`s filled from the binds, and nothing else is sent: a bind it does not name
+is not a query parameter. An `Http` query fills `{bind}` in its `path`, its `params` values and the strings of its
+`body`; a value that is only `{bind}` becomes the bind itself, so a list is sent as a JSON array or a repeated parameter
+(`?ids=A&ids=B`). Numbers with a point arrive as exact `Decimal`s. Records become one Arrow table:
 a nested object is a struct column, which the loader flattens to dot-paths, and a key some records omit is null in
 them.
 
@@ -164,15 +165,9 @@ class HttpSource:
     """Now, to read a `Retry-After` date against."""
 
     def fetch(self, query: str | Http, binds: Mapping[str, Bind], /) -> pa.Table:
-        if isinstance(query, str):
-            path = _format(query, binds, what=query)
-            named = _fields(query)
-            spec = Http(path=path)
-            params = {name: _param(value) for name, value in binds.items() if name not in named}
-        else:
-            spec = query
-            path = _format(query.path, binds, what=query.path)
-            params = {name: _param(_fill(value, binds, what=f"{query.path} params.{name}")) for name, value in query.params.items()}
+        spec = Http(query) if isinstance(query, str) else query
+        path = _format(spec.path, binds, what=spec.path)
+        params = {name: _param(_fill(value, binds, what=f"{spec.path} params.{name}")) for name, value in spec.params.items()}
         body = _filled_body(spec.body, binds, what=path) if spec.body is not None else None
         return self._pages(spec, path, params, body)
 
@@ -194,8 +189,8 @@ class HttpSource:
         url, page = path, 0
         while True:
             page += 1
-            response = self._call(spec.method, url, what=path, params=params, body=body, on_404=spec.on_404)
-            if response.status_code == 404:  # noqa: PLR2004 -- on_404 says this page, and so any after it, has no rows
+            response = self._call(spec.method, url, what=path, params=params, body=body, on_404=spec.on_404 if page == 1 else "error")  # a missing later page is no truncation
+            if response.status_code == 404:  # noqa: PLR2004 -- on_404 says the first page, and so the dataset, has no rows
                 return records_table(records, what=path)
             payload = _json(response, what=path)
             records += _records(payload, spec.records_path, what=path)
@@ -226,10 +221,6 @@ class HttpSource:
             msg = f"{what}: the server replied 404: has its data landed?"
             raise NotReady(msg)
         raise _failure(response, what, now=self.clock())
-
-
-def _fields(text: str) -> set[str]:
-    return {name for _, name, _, _ in string.Formatter().parse(text) if name is not None}
 
 
 def _format(text: str, binds: Mapping[str, Bind], *, what: str) -> str:

@@ -10,8 +10,8 @@ takes, and the rules its rows meet. A declaration only: importing one opens noth
 | Tuning | `batch_size`, `timeout`, `max_rows`, `cacheable` |
 
 `(source, query)` asks `source` for `query`. For a SQL source a `Path`, or a `str` ending in `.sql`, is a file and any
-other `str` inline SQL; for `file`, a path or URL; for `http`, a `str` is a GET of a path with the binds as query
-parameters, and an `Http` is anything more. A callable query, a `FetchFn`, is never passed to a source: the loader opens
+other `str` inline SQL; for `file`, a path or URL; for `http`, a `str` is a GET of a path, its `{bind}`s filled and no
+query parameters, and an `Http` is anything more, its parameters in `params`. A callable query, a `FetchFn`, is never passed to a source: the loader opens
 the dataset's source and calls it with a `FetchContext`. A fetch that depends on another dataset says so as any
 dataset does, with `needs` and `.given(...)`, and reads them in `ctx.binds`.
 
@@ -25,7 +25,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
-from typing import Literal, Protocol, Self, cast, overload, runtime_checkable
+from typing import Any, Literal, Protocol, Self, cast, overload, runtime_checkable
 
 import pandas as pd
 import pyarrow as pa
@@ -60,7 +60,7 @@ class Cursor:
 @dataclass(frozen=True)
 class Http:
     """A query for an `http` source that is more than a GET of a path. Strings in `path`, `params` and `body` may name
-    binds, as `"/v1/prices/{as_of_date}"`."""
+    binds, as `"/v1/prices/{as_of_date}"`; only `params` are sent as query parameters."""
 
     path: str
     method: Literal["GET", "POST"] = "GET"
@@ -72,13 +72,14 @@ class Http:
     paginate: NextLink | Cursor | None = None
     max_pages: int = 1000
     on_404: Literal["error", "not_ready", "empty"] = "error"
+    """What a 404 on the first page means: an error, data not landed, or no rows. On a later page it is an error."""
 
 
 class HttpResponse(Protocol):
     @property
     def status_code(self) -> int: ...
 
-    def json(self) -> object: ...
+    def json(self) -> Any: ...  # noqa: ANN401 -- as `httpx.Response.json`: the row validates what it holds
 
 
 @runtime_checkable
