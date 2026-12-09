@@ -192,6 +192,7 @@ def test_a_summary_without_a_key_shows_each_added_and_removed_row_whole() -> Non
 
     assert sorted(lines[1:]) == ['  added {"portfolio": "P3", "quantity": 30}', '  removed {"portfolio": "P2", "quantity": 20}']
 
+
 def test_a_utc_timestamp_is_json_with_its_offset() -> None:
     class Stamp(Row):
         item_id: str

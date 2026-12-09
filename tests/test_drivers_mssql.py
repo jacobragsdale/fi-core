@@ -508,6 +508,7 @@ def test_a_column_named_by_a_keyword_is_quoted_in_every_statement() -> None:
     assert statements[3].startswith("UPDATE t SET t.[close] = s.[close], t.[level] = s.[level] FROM dbo.bars AS t INNER JOIN #job_stage AS s ON t.[date] = s.[date]")
     assert statements[4].startswith("INSERT INTO dbo.bars ([date], [close], [level]) SELECT s.[date], s.[close], s.[level] FROM #job_stage")
 
+
 def test_an_insert_the_server_counts_short_fails() -> None:
     with pytest.raises(RunError, match="wrote 1 rows, and was given 2"):
         table(Server(short=1)).insert(prices({}, {"security_id": "XS2"}))

@@ -508,6 +508,7 @@ def test_a_column_named_by_a_keyword_is_quoted_upper_case_in_every_statement() -
     )
     assert server.log[0][1] == {"owner": "WH", "name": "BARS"}  # the catalog is asked by name, as text, never quoted
 
+
 def test_an_upsert_into_a_table_whose_every_column_is_its_key_counts_every_row() -> None:
     server = Server(touched={"MERGE": 0})  # both rows there already: the MERGE inserts none and updates nothing
     rows = prices({}, {"security_id": "XS2"})
