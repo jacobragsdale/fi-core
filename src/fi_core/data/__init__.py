@@ -7,7 +7,7 @@ from fi_core.data.row import Column, Row, RowError, arrow_schema, columns, confo
 from fi_core.data.schema import Id, MaxLength, Precision, RunId, UtcDatetime, Zone
 from fi_core.data.shadow import ShadowReport, ShadowRoute
 from fi_core.data.source import Bind, Columns, Source, SourceConfig, TooManyRowsError, Transient
-from fi_core.data.table import DestColumn, Destination, Table, TableSpec, Within, Writer, check_table, check_values
+from fi_core.data.table import DestColumn, Destination, Table, TableSpec, Within, Writer, check_table, check_values, quoted
 
 __all__ = [
     "AS_OF",
@@ -51,5 +51,6 @@ __all__ = [
     "decimal",
     "empty",
     "frame",
+    "quoted",
     "to_models",
 ]
