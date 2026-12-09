@@ -289,13 +289,11 @@ def test_more_rows_than_max_rows_fails(server: Server, source: HttpSource) -> No
 # HttpSource, queries and binds
 
 
-def test_a_str_query_fills_its_path_and_sends_other_binds_as_parameters(server: Server, source: HttpSource) -> None:
-    source.fetch("/v1/prices/{as_of_date}", {"as_of_date": AS_OF_DATE, "ids": ("A", "B"), "limit": 5, "since": datetime(2026, 11, 30, 9, 30, tzinfo=UTC)})
+def test_a_str_query_fills_its_path_and_sends_no_binds_as_parameters(server: Server, source: HttpSource) -> None:
+    source.fetch("/v1/prices/{as_of_date}", {"as_of_date": AS_OF_DATE, "ids": ("A", "B"), "interval_start": datetime(2026, 11, 30, 9, 30, tzinfo=UTC)})
     url = server.seen[0].url
     assert url.path == "/v1/prices/2026-12-01"
-    assert url.params.get_list("ids") == ["A", "B"]
-    assert (url.params["limit"], url.params["since"]) == ("5", "2026-11-30T09:30:00+00:00")
-    assert "as_of_date" not in url.params
+    assert not url.params
 
 
 def test_a_format_spec_formats_a_bind(server: Server, source: HttpSource) -> None:
@@ -377,10 +375,15 @@ def test_a_failure_on_a_later_page_is_classified_too(server: Server, source: Htt
         source.fetch(Http("/v1/items", records_path="items", paginate=Cursor("after", "next")), {})
 
 
-def test_a_404_on_a_later_page_keeps_the_rows_already_read_under_on_404_empty(server: Server, source: HttpSource) -> None:
+def test_on_404_applies_to_the_first_page_and_a_404_on_a_later_page_is_invalid_data(server: Server, source: HttpSource) -> None:
+    query = Http("/v1/items", records_path="items", paginate=Cursor("after", "next"), on_404="empty")
+    server.replies = [replying(404, text="none")]
+    assert source.fetch(query, {}).num_rows == 0
+    server.seen.clear()
     server.replies = [replying(body={"items": [{"id": "A"}, {"id": "B"}], "next": "c"}), replying(404, text="no such page")]
-    table = source.fetch(Http("/v1/items", records_path="items", paginate=Cursor("after", "next"), on_404="empty"), {})
-    assert table["id"].to_pylist() == ["A", "B"]
+    with pytest.raises(InvalidData, match="no such page"):
+        source.fetch(query, {})
+    assert len(server.seen) == 2
 
 
 def test_an_empty_cursor_ends_the_pages(server: Server, source: HttpSource) -> None:

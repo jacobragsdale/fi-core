@@ -36,7 +36,7 @@ from fi_core.data._records import records_table
 from fi_core.data.dataset import Dataset, Http, HttpClient, Part, Provider, Query
 from fi_core.data.graph import checked
 from fi_core.data.layers import Layer, Patched, Patches, answering
-from fi_core.data.row import empty
+from fi_core.data.row import columns, empty
 from fi_core.data.shadow import ShadowReport, ShadowRoute, failed, reconcile
 from fi_core.data.source import Bind, Columns, Source, TooManyRowsError, Transient
 from fi_core.errors import Unavailable
@@ -59,7 +59,9 @@ class Skipped(Exception):  # noqa: N818 -- not an error: the call was never made
 class TaskGroup:
     """Runs each submitted call in a thread and waits for them all on exit. The first failure stops the rest: loads
     waiting for a source's slot are skipped, and those already running end at their source's timeout. Nested groups
-    share the stop. Given `end`, a `time.monotonic()` reading, the group stops waiting then and raises `Unavailable`."""
+    share the stop. Given `end`, a `time.monotonic()` reading, the group stops waiting then and raises `Unavailable`;
+    the calls in flight end by then too, since each call's timeout is at most what is left of the deadline. One
+    exception: a SQL statement in a read-only transaction keeps its connection's timeout."""
 
     def __init__(self, *, end: float | None = None, deadline_s: float | None = None) -> None:
         self._stop = _stop.get() or threading.Event()
@@ -135,6 +137,8 @@ class DatasetRead(BaseModel):
     fetched_at: datetime | None = None
     """When its source was first asked for it; None where a layer or a cache answered it."""
     shadow_diffs: int | None = None
+    shadow_error: str | None = None
+    """Why its shadow failed to load; None when it loaded, or has no shadow."""
 
 
 class Reads:
@@ -172,6 +176,8 @@ class Policy:
     sparse: bool = False
     """A declared nullable column it does not return is null, as for a JSON API that omits null fields; otherwise a
     missing column fails, as it must for SQL."""
+    timeout_s: float | None = None
+    """The source's own timeout on a call, which a dataset's `timeout` and the load's deadline shorten."""
 
 
 def backoff(attempt: int) -> float:
@@ -367,9 +373,9 @@ class Loader:
     def _fetch(self, dataset: Dataset, provider: str | None, spec: Provider, binds: Mapping[str, Bind], logged: dict[str, object]) -> tuple[Part, DatasetRead]:
         """The validated rows and how they were read, once a slot was free, retrying a `Transient` failure as the
         source's policy says."""
-        timeout = spec.timeout if spec.timeout is not None else dataset.timeout
-        max_rows = spec.max_rows if spec.max_rows is not None else dataset.max_rows
         policy = self.policies.get(spec.source, Policy())
+        own_timeout = spec.timeout or dataset.timeout or policy.timeout_s
+        max_rows = spec.max_rows if spec.max_rows is not None else dataset.max_rows
         attempt = 0
         while True:
             start = time.perf_counter()
@@ -378,6 +384,7 @@ class Loader:
                 _skip_if_stopped()
                 fetched_at = self.clock()
                 source = self._source(spec.source, f"dataset {dataset.name}")
+                timeout = min((limit for limit in (own_timeout, self._left()) if limit is not None), default=None)  # after the slot: waiting for it counts
                 if (timeout is not None or max_rows is not None) and isinstance(source, Limited):
                     source = source.limited(timeout_s=timeout, max_rows=max_rows)
                 try:
@@ -387,10 +394,10 @@ class Loader:
                     if attempt >= policy.retries:
                         msg = f"{spec.source} failed {attempt + 1} times, its retries spent, loading {dataset.name}: {error}"
                         raise Unavailable(msg) from error
-                    log.warning("%s failed transiently; retrying", spec.source, extra={"dataset": dataset.name, "provider": provider, "attempt": attempt + 1, "error": str(error)})
-                    pause = max(self.wait(attempt), error.retry_after_s or 0.0)
-            self._pause(pause)
+                    pause, reason = max(self.wait(attempt), error.retry_after_s or 0.0), str(error)
+            self._pause(pause)  # raises once the run has stopped or the deadline would pass, so a retry is logged only when it happens
             attempt += 1
+            log.warning("%s failed transiently; retrying", spec.source, extra={"dataset": dataset.name, "provider": provider, "attempt": attempt, "wait_s": pause, "error": reason})
         if max_rows is not None and table.num_rows > max_rows:
             raise TooManyRowsError(_label(spec), max_rows)
         table = spec.prepare(_flattened(table), name=dataset.name)
@@ -402,6 +409,15 @@ class Loader:
         read = DatasetRead(source=f"file:{spec.query}" if spec.source == "file" else spec.source, provider=provider, fetched_at=fetched_at, retries=attempt)
         with timed(log, "validated", dataset=dataset.name):
             return dataset.validate(table), read
+
+    def _left(self) -> float | None:
+        """Seconds until the load's deadline; None without one."""
+        if self.end is None:
+            return None
+        if (left := self.end - time.monotonic()) <= 0:
+            msg = f"the load passed its deadline of {self.deadline_s:g} seconds"
+            raise Unavailable(msg)
+        return left
 
     def _pause(self, seconds: float) -> None:
         """Wait before a retry, unless the load's deadline would pass first, or another load has failed."""
@@ -445,13 +461,13 @@ def _flattened(table: pa.Table) -> pa.Table:
 
 
 def _with_absent_nulls(table: pa.Table, dataset: Dataset) -> pa.Table:
-    """A sparse source's reply with a null column for each nullable field its records omit. A reply with no columns is
-    no rows, left so, for the dataset's `empty` rule to judge."""
+    """A sparse source's reply with a null column for each nullable column its records omit, with a default or not. A
+    reply with no columns is no rows, left so, for the dataset's `empty` rule to judge."""
     if not table.num_columns:
         return table
-    for name, info in dataset.row.model_fields.items():
-        if name not in table.column_names and not info.is_required() and info.get_default() is None:
-            table = table.append_column(name, pa.nulls(table.num_rows))
+    for column in columns(dataset.row):
+        if column.nullable and column.name not in table.column_names:
+            table = table.append_column(column.name, pa.nulls(table.num_rows))
     return table
 
 
@@ -654,7 +670,10 @@ class _Landing:
         layer = self.layered.get(dataset.name)
         called = self.loader.reads.get(dataset.name) if self.loader.reads else None
         diffs = len(shadow.diffs) if shadow is not None and shadow.error is None else None
-        record = (called or DatasetRead()).model_copy(update={"rows": len(rows), "dropped": len(dropped), "seconds": round(time.perf_counter() - start, 3), "shadow_diffs": diffs})
+        error = shadow.error if shadow is not None else None
+        record = (called or DatasetRead()).model_copy(
+            update={"rows": len(rows), "dropped": len(dropped), "seconds": round(time.perf_counter() - start, 3), "shadow_diffs": diffs, "shadow_error": error}
+        )
         if layer is not None:
             record = record.model_copy(update={"layer": layer.name, "provider": None, "source": record.source if record.source is not None and record.source.startswith("file:") else None})
         with self._lock:

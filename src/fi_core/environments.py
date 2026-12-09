@@ -18,7 +18,11 @@ name its own variables as fallbacks (`resolve_environment_selector`).
 
 `${VAR}` is replaced when a source or destination is first opened, so an unused one's credentials need not be set. A
 source opened to read leaves its `write` table as written, so a run that only reads never needs the login that writes;
-the same source opened as a destination replaces the variables of both, naming any that are not set.
+the same source opened as a destination replaces the variables of both, naming any that are not set. `preflight` finds
+what would stop them opening without opening any.
+
+A relative path in the file (a `data` folder, a `root`, `snapshot_root`) is relative to the file's folder, whatever the
+working directory, once its `${VAR}`s are replaced.
 
 Sources: `file` (which always exists, as files by path), `http`, `mssql`, `oracle` (the `[mssql]` and `[oracle]`
 extras, imported only when used), or an adapter class, `package.module:ClassName`, whose `open(config)` is a context
@@ -28,12 +32,13 @@ manager that yields its source. Destinations: `mssql` (and its legacy spelling `
 import importlib
 import os
 import threading
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, cast, override
 
+import httpx
 from fi_job_contract.environments import FI_ENVIRONMENT_ENV, read_environment_section, resolve_environments_location, resolve_snapshot_root, substitute_env_vars
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError
 
@@ -63,6 +68,8 @@ class Environment:
     name: str
     file: str
     """Where it was read from, for messages."""
+    base: Path = field(default_factory=Path.cwd)
+    """The folder a relative path in it is relative to: the file's own."""
     snapshot_root: str | None = None
     """As written; `resolved_snapshot_root` replaces its variables and applies the overrides."""
     sources: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
@@ -82,15 +89,11 @@ class Environment:
 
     def resolved_snapshot_root(self, *, explicit: str | None = None, env_var_value: str | None = None, fallback: str | None = None, environ: Mapping[str, str] | None = None) -> str | None:
         """The snapshot root: `explicit`, else `env_var_value` (a framework's variable), else this environment's (its
-        `${VAR}` replaced), else `fallback`."""
-        return resolve_snapshot_root(
-            explicit=explicit,
-            env_var_value=env_var_value,
-            environment_snapshot_root=self.snapshot_root,
-            fallback=fallback,
-            environ=environ,
-            where=f"{self.file} [environments.{self.name}] snapshot_root",
-        )
+        `${VAR}` replaced, and relative to `base`), else `fallback`. The caller anchors the others."""
+        if (given := resolve_snapshot_root(explicit=explicit, env_var_value=env_var_value)) is not None:
+            return given
+        own = resolve_snapshot_root(environment_snapshot_root=self.snapshot_root, environ=environ, where=f"{self.file} [environments.{self.name}] snapshot_root")
+        return _rooted(own, self.base) if own is not None else fallback
 
 
 def resolve_environment_selector(
@@ -123,10 +126,11 @@ def read(location: str | Path, environment: str, *, relative_to: Path | None = N
             msg = f"{where} [environments.{environment}.sources.{name}]: {error}"
             raise ValueError(msg) from None
         sources[name] = dict(definition)
-    base = Path(where).parent if Path(where).is_file() else relative_to or Path.cwd()
+    base = (Path(where).parent if Path(where).is_file() else relative_to or Path.cwd()).absolute()
     return Environment(
         name=raw.name,
         file=where,
+        base=base,
         snapshot_root=raw.snapshot_root,
         sources=sources,
         destinations={name: dict(definition) for name, definition in raw.destinations.items()},
@@ -145,6 +149,11 @@ def _folder(folder: str, base: Path, *, where: str) -> Path:
         msg = f"{where}: data folder {folder} is not a folder; there is no {path}"
         raise FileNotFoundError(msg)
     return path
+
+
+def _rooted(root: str, base: Path) -> str:
+    """A URL or an absolute path as written; any other path joined to `base`."""
+    return root if "://" in root or Path(root).is_absolute() else str(base / root)
 
 
 def _providers(raw: Mapping[str, object], *, where: str) -> dict[str, str | ShadowRoute]:
@@ -236,7 +245,7 @@ def _driver(kind: str, values: Mapping[str, object], *, where: str, environ: Map
 
 def _policy(definition: Mapping[str, object]) -> Policy:
     config = SourceConfig.model_validate(dict(definition))
-    return Policy(retries=config.retries, batch_size=config.batch_size, whole=config.kind == FILE, sparse=config.kind == "http")
+    return Policy(retries=config.retries, batch_size=config.batch_size, whole=config.kind == FILE, sparse=config.kind == "http", timeout_s=config.timeout_s)
 
 
 class OpenedSources(Mapping[str, Source]):
@@ -252,7 +261,7 @@ class OpenedSources(Mapping[str, Source]):
         self._lock = threading.Lock()
         defined = environment.sources if environment is not None else {}
         self.policies: Mapping[str, Policy] = {FILE: Policy(whole=True), **{name: _policy(definition) for name, definition in defined.items()}}
-        """Retries, batch size, and whether a source returns every row (`file`) or omits null fields (`http`)."""
+        """Retries, batch size, timeout, and whether a source returns every row (`file`) or omits null fields (`http`)."""
         self.limits: Mapping[str, threading.Semaphore] = {name: threading.Semaphore(SourceConfig.model_validate(dict(definition)).max_concurrent) for name, definition in defined.items()}
         """Calls each source may serve at once, its `max_concurrent`."""
 
@@ -264,7 +273,7 @@ class OpenedSources(Mapping[str, Source]):
             environment = self.environment
             if environment is None or (definition := environment.sources.get(name)) is None:
                 raise KeyError(name)
-            self._open[name] = self._stack.enter_context(open_source(definition, where=environment.where("sources", name), environ=self._environ))
+            self._open[name] = self._stack.enter_context(open_source(definition, where=environment.where("sources", name), environ=self._environ, base=environment.base))
             return self._open[name]
 
     @override
@@ -315,15 +324,16 @@ def open_loader(
         )
 
 
-def open_source(definition: Mapping[str, object], *, where: str, environ: Mapping[str, str] | None = None) -> AbstractContextManager[Source]:
+def open_source(definition: Mapping[str, object], *, where: str, environ: Mapping[str, str] | None = None, base: Path | None = None) -> AbstractContextManager[Source]:
     """A source from its definition, its `${VAR}` replaced except in its `write` table, as a context manager that closes
-    it."""
+    it. A relative `root` is relative to `base`, else the working directory."""
     values = _substitute(definition, where=where, environ=environ, skip_write=True)
     kind = str(values.get("kind"))
     match kind:
         case "file":
             files = _validated(FileConfig, values, where=where)
-            return nullcontext(FileSource(files.root, files.credential_kind))
+            root = _rooted(files.root, base) if files.root is not None and base is not None else files.root
+            return nullcontext(FileSource(root, files.credential_kind))
         case "http":
             return _http_source(_validated(HttpConfig, values, where=where))
         case "mssql" | "oracle":
@@ -337,7 +347,8 @@ def open_source(definition: Mapping[str, object], *, where: str, environ: Mappin
 
 @contextmanager
 def _http_source(config: HttpConfig) -> Generator[Source]:
-    with open_client(str(config.url), headers=config.headers, timeout_s=config.timeout_s) as client:
+    """A client whose transport never retries: the loader's is the one retry loop, within the load's deadline."""
+    with open_client(str(config.url), headers=config.headers, timeout_s=config.timeout_s, transport=httpx.HTTPTransport()) as client:
         yield HttpSource(client, max_rows=config.max_rows, timeout_s=config.timeout_s)
 
 
@@ -388,28 +399,17 @@ def open_destination(environment: Environment, name: str, *, environ: Mapping[st
     | `noop` | `NoopDestination` |
     | `package.module:name` | what its `open(config)` yields |
     """
-    if (definition := environment.destinations.get(name)) is not None:
-        where = environment.where("destinations", name)
-    elif (definition := environment.sources.get(name)) is not None:
-        where = environment.where("sources", name)
-    else:
-        msg = f"destination {name!r} is not defined in {environment.file} [environments.{environment.name}]: define it under destinations"
-        raise LookupError(msg)
-    sql = str(definition.get("kind")) in {*_MSSQL, "oracle"}
-    values = _substitute(definition, where=where, environ=environ, skip_write=sql)  # a SQL `write` table: by its driver, once
+    values, where = _resolved_destination(environment, name, environ=environ)
     kind = str(values.get("kind"))
     match kind:
         case "parquet-table":
-            if environment.name == PROD:
-                msg = f"{where}: parquet-table is a dev stand-in for a SQL table, and is refused in {PROD}"
-                raise ValueError(msg)
-            return nullcontext(ParquetDestination(Root.at(_validated(ParquetTableConfig, values, where=where).root)))
+            return nullcontext(ParquetDestination(Root.at(_rooted(_validated(ParquetTableConfig, values, where=where).root, environment.base))))
         case "file":
             if "path" in values:
                 msg = f"{where}: a file destination names the folder outputs are written under as root, not path; each output names its own file"
                 raise ValueError(msg)
             files = _validated(FileDestinationConfig, values, where=where)
-            return nullcontext(FileSource(credential_kind=files.credential_kind).locate(files.root))
+            return nullcontext(FileSource(credential_kind=files.credential_kind).locate(_rooted(files.root, environment.base)))
         case "http":
             config = _validated(HttpDestinationConfig, values, where=where)
             return cast("AbstractContextManager[object]", open_client(str(config.url), headers=config.headers, timeout_s=config.timeout_s))
@@ -423,3 +423,43 @@ def open_destination(environment: Environment, name: str, *, environ: Mapping[st
         case _:
             msg = f"{where}: kind {kind!r} is not a destination: mssql, oracle, file, http, noop, parquet-table, or an adapter as package.module:name"
             raise ValueError(msg)
+
+
+def _resolved_destination(environment: Environment, name: str, *, environ: Mapping[str, str] | None) -> tuple[dict[str, object], str]:
+    """The destination's definition, from its destinations else its sources, its `${VAR}`s replaced, and where it is
+    defined; a `parquet-table` in `prod` is refused."""
+    if (definition := environment.destinations.get(name)) is not None:
+        where = environment.where("destinations", name)
+    elif (definition := environment.sources.get(name)) is not None:
+        where = environment.where("sources", name)
+    else:
+        msg = f"destination {name!r} is not defined in {environment.file} [environments.{environment.name}]: define it under destinations"
+        raise LookupError(msg)
+    sql = str(definition.get("kind")) in {*_MSSQL, "oracle"}
+    values = _substitute(definition, where=where, environ=environ, skip_write=sql)  # a SQL `write` table: by its driver, once
+    if values.get("kind") == "parquet-table" and environment.name == PROD:
+        msg = f"{where}: parquet-table is a dev stand-in for a SQL table, and is refused in {PROD}"
+        raise ValueError(msg)
+    return values, where
+
+
+def preflight(environment: Environment, *, sources: Iterable[str] = (), destinations: Iterable[str] = (), environ: Mapping[str, str] | None = None) -> list[str]:
+    """Every reason these sources and destinations cannot open here, found without opening one: a name the environment
+    does not define, a `${VAR}` that is not set, a `parquet-table` in `prod`. Empty when none."""
+    reasons: list[str] = []
+    for name in sources:
+        if name == FILE:
+            continue
+        if (definition := environment.sources.get(name)) is None:
+            reasons.append(f"source {name!r} is not defined in {environment.file} [environments.{environment.name}]: define it under sources")
+            continue
+        try:
+            _substitute(definition, where=environment.where("sources", name), environ=environ, skip_write=True)
+        except LookupError as error:
+            reasons.append(str(error))
+    for name in destinations:
+        try:
+            _resolved_destination(environment, name, environ=environ)
+        except (LookupError, ValueError) as error:
+            reasons.append(str(error))
+    return reasons

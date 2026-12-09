@@ -1,6 +1,7 @@
-"""Shadow reconciliation: fetch a dataset's `primary` and `shadow` providers together, return the primary's rows, and
-compare the shadow's with them by key (`fi_core.diff`). Pure: the loader runs it, and a shadow's failure never fails
-the primary load; it is recorded in `ShadowReport.error`."""
+"""Shadow reconciliation: once a dataset's `primary` provider has loaded, the loader fetches its `shadow` provider on
+the same loader, returns the primary's rows, and compares the shadow's with them by key (`fi_core.diff`). Pure: the
+loader runs it, and a shadow's failure never fails the primary load; it is recorded in `ShadowReport.error` and a run's
+`DatasetRead.shadow_error`. In a notebook, `Loader.compare` returns the `ShadowReport` itself."""
 
 import math
 from collections.abc import Mapping

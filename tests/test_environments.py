@@ -2,9 +2,12 @@
 adapter classes written to `tmp_path` as a package's would be."""
 
 import json
+import re
 import textwrap
+from contextlib import chdir
 from pathlib import Path
 
+import httpcore
 import httpx
 import pyarrow as pa
 import pytest
@@ -13,7 +16,7 @@ from fi_core.data import Dataset, Row, ShadowRoute
 from fi_core.data.loader import Policy
 from fi_core.drivers.mssql import MssqlDatabase
 from fi_core.drivers.oracle import OracleDatabase
-from fi_core.environments import Environment, NoopDestination, open_destination, open_loader, open_source, open_sources, read, resolve_environment_selector
+from fi_core.environments import Environment, NoopDestination, open_destination, open_loader, open_source, open_sources, preflight, read, resolve_environment_selector
 from fi_core.files import FileSource, ParquetDestination
 from fi_core.http import HttpSource
 from fi_core.storage import Root
@@ -76,6 +79,15 @@ def environments(tmp_path: Path, text: str) -> Path:
     path = tmp_path / "environments.toml"
     path.write_text(textwrap.dedent(text))
     return path
+
+
+def connection_retries(client: httpx.Client) -> int:
+    """How often the client's transport retries a connection that failed to open."""
+    transport = client._transport  # noqa: SLF001 -- what the client was built with
+    assert isinstance(transport, httpx.HTTPTransport)
+    pool = transport._pool  # noqa: SLF001 -- httpcore's pool, which holds the setting
+    assert isinstance(pool, httpcore.ConnectionPool)
+    return pool._retries  # noqa: SLF001
 
 
 # Reading
@@ -156,6 +168,48 @@ def test_data_folders_are_the_files_folders_and_must_exist(tmp_path: Path) -> No
     assert env.data == (tmp_path / "mock" / "warehouse", absolute)
     with pytest.raises(FileNotFoundError, match="data folder missing"):
         read(environments(tmp_path, '[environments.dev]\ndata = ["missing"]\n'), "dev")
+
+
+def test_relative_roots_are_the_environments_files_whatever_the_working_directory(tmp_path: Path) -> None:
+    config, elsewhere = tmp_path / "config", tmp_path / "elsewhere"
+    config.mkdir()
+    elsewhere.mkdir()
+    environments(
+        config,
+        f"""
+        [environments.dev]
+        snapshot_root = "snapshots"
+        [environments.dev.sources.landing]
+        kind = "file"
+        root = "${{CONTOSO_DATA}}/landing"
+        [environments.dev.sources.absolute]
+        kind = "file"
+        root = "{elsewhere.as_posix()}"
+        [environments.dev.sources.lake]
+        kind = "file"
+        root = "abfss://landing@contoso.dfs.core.windows.net/raw"
+        [environments.dev.destinations.tables]
+        kind = "parquet-table"
+        root = "tables"
+        [environments.dev.destinations.out]
+        kind = "file"
+        root = "out"
+        """,
+    )
+    with chdir(tmp_path):
+        env = read("config/environments.toml", "dev")
+    with chdir(elsewhere):
+        assert env.base == config
+        assert env.resolved_snapshot_root(environ={}) == str(config / "snapshots")
+        assert env.resolved_snapshot_root(explicit="runs", environ={}) == "runs"  # the caller anchors its own
+        with open_sources(env, environ={"CONTOSO_DATA": "data"}) as sources:
+            assert sources["landing"] == FileSource(str(config / "data" / "landing"))
+            assert sources["absolute"] == FileSource(elsewhere.as_posix())
+            assert sources["lake"] == FileSource("abfss://landing@contoso.dfs.core.windows.net/raw")
+        with open_destination(env, "out") as out:
+            assert out == Root.at(config / "out")
+        with open_destination(env, "tables") as tables:
+            assert tables == ParquetDestination(Root.at(config / "tables"))
 
 
 def test_a_relative_location_is_read_against_relative_to(tmp_path: Path) -> None:
@@ -259,8 +313,9 @@ def test_sources_open_on_first_use_with_their_variables_replaced(tmp_path: Path)
         assert sources["api"] is api
         assert str(api.client.base_url) == "https://api.contoso.com/"
         assert api.client.headers["X-Api-Key"] == "contoso-key"
-        assert sources.policies["api"] == Policy(retries=5, batch_size=50, sparse=True)
-        assert sources.policies["files"] == Policy(retries=2, batch_size=1000, whole=True)
+        assert connection_retries(api.client) == 0  # the loader's is the one retry loop
+        assert sources.policies["api"] == Policy(retries=5, batch_size=50, sparse=True, timeout_s=120.0)
+        assert sources.policies["files"] == Policy(retries=2, batch_size=1000, whole=True, timeout_s=120.0)
         assert sources.limits["api"]._value == 2  # noqa: SLF001 -- the semaphore's count
         assert sources["files"] == FileSource(str(tmp_path))
         with pytest.raises(LookupError, match=r"sources\.unused\].*\$\{NOT_SET\}"):
@@ -340,6 +395,7 @@ def test_an_http_destination_is_a_client_closed_with_the_block() -> None:
     with open_destination(env, "orders", environ={"CONTOSO_TOKEN": "t"}) as client:
         assert isinstance(client, httpx.Client)
         assert (str(client.base_url), client.headers["Authorization"], client.timeout.read) == ("https://orders.contoso.com/", "Bearer t", 9.0)
+        assert connection_retries(client) == 3  # a connection that never opened is safe to retry for a POST
     assert client.is_closed
 
 
@@ -402,7 +458,7 @@ def test_open_loader_wires_the_environments_sources_folders_and_providers(tmp_pa
     (tmp_path / "things.csv").write_text("id\nA\n")
     env = Environment("dev", "environments.toml", sources={"api": {"kind": "http", "url": "https://api.contoso.com", "retries": 2}}, data=(tmp_path,), provider="desk", providers={"other": "api"})
     with open_loader(env, deadline_s=30) as loader:
-        assert (loader.policies["api"], loader.limits.keys(), loader.deadline_s) == (Policy(retries=2, sparse=True), {"api"}, 30)
+        assert (loader.policies["api"], loader.limits.keys(), loader.deadline_s) == (Policy(retries=2, sparse=True, timeout_s=120.0), {"api"}, 30)
         assert (loader.default_provider, loader.providers) == ("desk", {"other": "api"})
         assert loader.load(Dataset("things", Thing, source="api", query="/v1/things"))["id"].tolist() == ["A"]
         api = loader.sources["api"]
@@ -423,6 +479,32 @@ def test_a_destination_is_looked_up_by_name() -> None:
         open_destination(env, "orders")
     with pytest.raises(ValueError, match="is not a destination"):
         open_destination(env, "x")
+
+
+def test_preflight_names_every_reason_without_opening_anything(adapters: Path) -> None:
+    adapter = {"kind": "contoso_adapters:Adapter", "events": str(adapters), "user": "${CONTOSO_READER}", "write": {"user": "${CONTOSO_WRITER}"}}
+    env = Environment(
+        "prod",
+        "environments.toml",
+        sources={"api": {"kind": "http", "url": "https://${CONTOSO_HOST}"}, "vendor": adapter},
+        destinations={"tables": {"kind": "parquet-table", "root": "tables"}, "orders": {"kind": "http", "url": "https://${CONTOSO_ORDERS}"}, "skip": {"kind": "noop"}},
+    )
+    reasons = preflight(env, sources=["file", "api", "vendor", "missing"], destinations=["tables", "orders", "skip", "nowhere", "vendor"], environ={"CONTOSO_READER": "reader"})
+    expected = [
+        r"sources\.api\].*\$\{CONTOSO_HOST\}",
+        r"source 'missing' is not defined",
+        r"destinations\.tables\]: parquet-table .* refused in prod",
+        r"destinations\.orders\].*\$\{CONTOSO_ORDERS\}",
+        r"destination 'nowhere' is not defined",
+        r"sources\.vendor\].*\$\{CONTOSO_WRITER\}",  # as a destination, its write login too
+    ]
+    assert len(reasons) == len(expected)
+    for reason, pattern in zip(reasons, expected, strict=True):
+        assert re.search(pattern, reason), reason
+    assert events(adapters) == []
+    everything = {"CONTOSO_HOST": "h", "CONTOSO_READER": "r", "CONTOSO_WRITER": "w", "CONTOSO_ORDERS": "o"}
+    dev = Environment("dev", env.file, sources=env.sources, destinations=env.destinations)
+    assert preflight(dev, sources=["api", "vendor"], destinations=["tables", "orders", "skip", "vendor"], environ=everything) == []
 
 
 def test_read_accepts_parquet_table_and_noop_and_dispatches_sql_drivers(tmp_path: Path) -> None:

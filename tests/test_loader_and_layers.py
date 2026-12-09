@@ -2,7 +2,9 @@
 
 import itertools
 import json
+import logging
 import pickle
+import socket
 import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
@@ -21,6 +23,7 @@ from fi_core.data.dataset import FetchContext, Part
 from fi_core.data.layers import FolderLayer, Patched, Patches, SnapshotLayer, first_date
 from fi_core.data.loader import DatasetRead, Loaded, Loader, Policy, Reads, load_all
 from fi_core.data.source import Bind, Columns, Source
+from fi_core.environments import Environment, open_loader
 from fi_core.errors import InvalidData, NotReady, Unavailable
 from fi_core.files import FileSource
 from fi_core.storage import Root
@@ -44,6 +47,12 @@ class Price(Row):
 class Item(Row):
     item_id: str
     name: str | None = None
+
+
+class Listing(Row):
+    item_id: str
+    venue: str | None
+    """Nullable without a default."""
 
 
 class Stamp(Row):
@@ -508,7 +517,7 @@ def test_a_shadow_is_compared_and_never_returned() -> None:
     loaded = run(within, dataset)
     assert reports[0].ok
     assert loaded.shadow["prices"].ok
-    assert loaded.reads["prices"].shadow_diffs == 0
+    assert (loaded.reads["prices"].shadow_diffs, loaded.reads["prices"].shadow_error) == (0, None)
 
 
 def test_a_failing_shadow_is_reported_not_raised() -> None:
@@ -520,6 +529,8 @@ def test_a_failing_shadow_is_reported_not_raised() -> None:
     assert loaded.frames["prices"]["price"].tolist() == [10.0, 20.0]
     assert loaded.shadow["prices"].error == "RuntimeError: vendor b is down"
     assert (loaded.shadow["prices"].primary_rows, loaded.reads["prices"].shadow_diffs) == (2, None)
+    assert loaded.reads["prices"].shadow_error == "RuntimeError: vendor b is down"
+    assert DatasetRead.model_validate_json(loaded.reads["prices"].model_dump_json()) == loaded.reads["prices"]
     with pytest.raises(LookupError, match="no provider 'c'"):
         Loader({"a": vendor_a}, providers={"prices": ShadowRoute("a", "c")}).load(dataset)
 
@@ -680,6 +691,33 @@ def test_a_retry_that_would_pass_the_deadline_is_not_waited_for() -> None:
     assert len(flaky.calls) == 2
 
 
+def test_a_call_inherits_what_is_left_of_the_deadline_after_waiting_for_its_slot() -> None:
+    bounded = Bounded(answers)
+    loader = Loader({"db": bounded}, policies={"db": Policy(timeout_s=60.0)})
+    loader.load(PRICES_SET)
+    loader.load(replace(PRICES_SET, timeout=9.0))
+    assert bounded.limits == [(60.0, None), (9.0, None)]
+    replace(loader, end=time.monotonic() + 5.0, deadline_s=5.0).load(PRICES_SET)
+    assert 4.0 < cast("float", bounded.limits[-1][0]) <= 5.0
+    with pytest.raises(Unavailable, match="passed its deadline of 5 seconds"):
+        replace(loader, end=time.monotonic(), deadline_s=5.0).load(PRICES_SET)
+    assert len(bounded.calls) == 3
+
+
+def test_a_call_to_a_stalled_server_ends_at_the_deadline_with_no_retry_logged(caplog: pytest.LogCaptureFixture) -> None:
+    with socket.create_server(("127.0.0.1", 0)) as stalled:  # the kernel accepts connections; nothing ever replies
+        url = f"http://127.0.0.1:{stalled.getsockname()[1]}"
+        env = Environment("dev", "environments.toml", sources={"api": {"kind": "http", "url": url, "timeout_s": 10, "retries": 2}})
+        with open_loader(env, deadline_s=1.0) as opened, caplog.at_level(logging.WARNING, logger="fi_core.data.loader"):
+            start = time.monotonic()
+            loader = replace(opened, end=start + 1.0)
+            with pytest.raises(Unavailable, match="deadline of 1 seconds"):
+                loader.load(Dataset("items", Item, source="api", query="/v1/items"))
+            elapsed = time.monotonic() - start
+    assert 0.9 < elapsed < 3.0
+    assert not [record for record in caplog.records if "retrying" in record.getMessage()]
+
+
 # Fetch functions, sparse sources, raw results and limits
 
 
@@ -702,6 +740,11 @@ def test_a_sparse_source_leaves_absent_nullable_columns_null() -> None:
     assert Loader({"api": only_ids}, policies={"api": Policy(sparse=True)}).load(items)["name"].isna().all()
     with pytest.raises(InvalidData, match="name"):
         Loader({"api": only_ids}).load(items)
+
+
+def test_a_sparse_source_leaves_a_nullable_column_without_a_default_null() -> None:
+    listings = Dataset("listings", Listing, source="api", query="/listings")
+    assert Loader({"api": returning({"item_id": ["A", "B"]})}, policies={"api": Policy(sparse=True)}).load(listings)["venue"].isna().all()
 
 
 @pytest.mark.parametrize("result", [pytest.param({"item_id": ["A"], "price": [2]}, id="columns"), pytest.param(pa.table({"item_id": ["A"], "price": [2.0]}), id="arrow")])
