@@ -49,9 +49,18 @@ class FrameDiff:
         head = f"{self.before_rows} rows before, {self.after_rows} after: {self.matched} matched, {self.added} added, {self.removed} removed, {self.changed} changed"
         if self.columns:
             head += " (" + ", ".join(f"{column}: {count}" for column, count in sorted(self.columns.items())) + ")"
-        lines = [f"  {row.kind} {row.key}" + (f" {row.column}: {row.before} -> {row.after}" if row.kind == "changed" else "") for row in self.diffs.head(sample).itertuples()]
-        more = [f"  and {len(self.diffs) - sample} more"] if len(self.diffs) > sample else []
+        lines = [f"  {_line(row)}" for row in self.diffs.head(sample).to_dict("records")]
+        more = [f"  and {len(self.diffs) - sample} more differences"] if len(self.diffs) > sample else []
         return "\n".join([head, *lines, *more])
+
+
+def _line(row: Mapping[Hashable, object]) -> str:
+    """One difference: a changed value by key and column, or a row added or removed, by key, or whole where the frames
+    have no key."""
+    kind, key = row["kind"], row["key"]
+    if kind == "changed":
+        return f"changed {key} {row['column']}: {row['before']} -> {row['after']}"
+    return f"{kind} {row['after'] if kind == 'added' else row['before']}" if pd.isna(key) else f"{kind} {key}"
 
 
 def diff_frames(before: pd.DataFrame, after: pd.DataFrame, *, key: Sequence[str], tolerance: Tolerance = 0.0) -> FrameDiff:
