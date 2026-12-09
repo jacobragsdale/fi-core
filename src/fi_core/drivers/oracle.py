@@ -46,7 +46,7 @@ from fi_core import _arrow
 from fi_core.data.dataset import Http
 from fi_core.data.row import Column, Row, columns, conform
 from fi_core.data.source import Bind, SourceConfig, TooManyRowsError, Transient
-from fi_core.data.table import DestColumn, TableSpec, Within
+from fi_core.data.table import DestColumn, TableSpec, Within, quoted
 from fi_core.drivers import _sql
 from fi_core.drivers._sql import binds_named
 from fi_core.errors import InvalidData
@@ -464,12 +464,12 @@ class OracleTable:
         binds: list[object] = []
         for column in found:
             if (value := equals[column.name]) is None:
-                where.append(f"{column.name} IS NULL")
+                where.append(f"{_q(column.name)} IS NULL")
             else:
                 binds.append(_sql.wall(value, column))
-                where.append(f"{column.name} = :{len(binds)}")
+                where.append(f"{_q(column.name)} = :{len(binds)}")
         _execute(self.connection, f"LOCK TABLE {self.name} IN SHARE ROW EXCLUSIVE MODE")
-        names = ", ".join(column.name for column in columns(self.row))
+        names = ", ".join(_q(column.name) for column in columns(self.row))
         sql = f"SELECT {names} FROM {self.name}" + (f" WHERE {' AND '.join(where)}" if where else "")
         table = _read(self.connection, sql, binds, max_rows=self.max_rows, what=f"the rows of {self.name} to lock")
         conformed, _ = conform(_sql.aware(table, self.row), self.row, name=self.name)
@@ -481,7 +481,7 @@ class OracleTable:
         position = matching.num_columns if matching is not None else 0
         if within is not None:
             (column,) = _sql.declared(self.row, [within.column])
-            conditions.append(f"{column.name} >= :{position + 1} AND {column.name} < :{position + 2}")
+            conditions.append(f"{_q(column.name)} >= :{position + 1} AND {_q(column.name)} < :{position + 2}")
             between = [_sql.wall(within.start, column), _sql.wall(within.end, column)]
         if matching is None:
             where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
@@ -489,7 +489,7 @@ class OracleTable:
         if not len(matching):
             return 0  # no row matches none
         found, rows = self._bound(_sql.distinct(matching))
-        matches = [f"{column.name} = :{index}" for index, column in enumerate(found, 1)]
+        matches = [f"{_q(column.name)} = :{index}" for index, column in enumerate(found, 1)]
         return self._many(f"DELETE FROM {self.name} WHERE {' AND '.join(matches + conditions)}", found, [(*row, *between) for row in rows])
 
     def upsert(self, rows: pa.Table) -> int:
@@ -510,19 +510,19 @@ class OracleTable:
         if not len(rows):
             return 0
         found, values = self._bound(rows)
-        inserted = self._many(f"INSERT INTO {self.name} ({', '.join(column.name for column in found)}) VALUES ({_positions(len(found))})", found, values)
+        inserted = self._many(f"INSERT INTO {self.name} ({', '.join(_q(column.name) for column in found)}) VALUES ({_positions(len(found))})", found, values)
         _sql.check_count(f"the insert into {self.name}", len(rows), inserted)
         return inserted
 
     def _merge(self, rows: pa.Table, key: Sequence[str], *, update: bool) -> int:
         found, values = self._bound(rows)
         names = [column.name for column in found]
-        source = ", ".join(f":{index} AS {name}" for index, name in enumerate(names, 1))
-        on = " AND ".join(f"t.{name} = s.{name}" for name in key)
+        source = ", ".join(f":{index} AS {_q(name)}" for index, name in enumerate(names, 1))
+        on = " AND ".join(f"t.{_q(name)} = s.{_q(name)}" for name in key)
         statement = f"MERGE INTO {self.name} t USING (SELECT {source} FROM dual) s ON ({on})"
         if update and (changed := [name for name in names if name not in key]):
-            statement += f" WHEN MATCHED THEN UPDATE SET {', '.join(f't.{name} = s.{name}' for name in changed)}"
-        statement += f" WHEN NOT MATCHED THEN INSERT ({', '.join(names)}) VALUES ({', '.join(f's.{name}' for name in names)})"
+            statement += f" WHEN MATCHED THEN UPDATE SET {', '.join(f't.{_q(name)} = s.{_q(name)}' for name in changed)}"
+        statement += f" WHEN NOT MATCHED THEN INSERT ({', '.join(map(_q, names))}) VALUES ({', '.join(f's.{_q(name)}' for name in names)})"
         return self._many(statement, found, values)
 
     def _bound(self, rows: pa.Table) -> tuple[list[Column], list[tuple[object, ...]]]:
@@ -546,6 +546,10 @@ class OracleTable:
                 cursor.executemany(statement, list(part))
                 written += cursor.rowcount
         return written
+
+
+def _q(name: str) -> str:
+    return quoted(name, "oracle")
 
 
 def _positions(count: int) -> str:

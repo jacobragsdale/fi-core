@@ -13,10 +13,13 @@ VDI, asks the VM's managed identity first. The query never appears in a location
 hold a secret. A container's root is never created: a role scoped to the container cannot, so it must exist."""
 
 import logging
+import os
+import socket
 import uuid
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pyarrow as pa
@@ -112,6 +115,50 @@ class Root:
 
     def move_to(self, other: Root) -> None:
         self.fs.move(self.path, other.path)
+
+
+@contextmanager
+def held(lock: Root) -> Generator[None]:
+    """Hold the file `lock` for the block, so one process at a time does what it guards, as publishing a run; it is
+    deleted when the block ends, however it ends. The file names its holder: host, pid and start time. While another
+    holds it, raise `FileExistsError` naming that holder and the file.
+
+    On a local or mounted path the file is created exclusively (`O_EXCL`, which SMB and NFSv3+ honour), so two
+    processes can never both hold it. A URL root has no exclusive create through `pyarrow.fs`: there the lock checks
+    that the file is absent and then writes it, which narrows a race between two processes and does not close it.
+
+    A lock left by a process that died without unwinding (SIGKILL, out of memory) is not broken here, since no host can
+    tell whether a process on another is alive: a person checks and deletes the file."""
+    lock.parent.make_dir()
+    try:
+        _create(lock, f"host {socket.gethostname()}, pid {os.getpid()}, since {datetime.now(UTC).isoformat(timespec='seconds')}")
+    except FileExistsError:
+        msg = f"{lock.location} is held by {_holder(lock)}: check that process, and delete the file if it is gone"
+        raise FileExistsError(msg) from None
+    try:
+        yield
+    finally:
+        with suppress(FileNotFoundError):
+            lock.delete_file()
+
+
+def _create(lock: Root, holder: str) -> None:
+    """Create `lock` holding `holder`, or raise `FileExistsError`: exclusively on a local or mounted path."""
+    if isinstance(lock.fs, pafs.LocalFileSystem):
+        with os.fdopen(os.open(lock.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "w", encoding="utf-8") as file:
+            file.write(holder)
+        return
+    if lock.exists():
+        raise FileExistsError(lock.location)
+    lock.write_bytes(holder.encode())
+
+
+def _holder(lock: Root) -> str:
+    """Who holds `lock`, as its file says, as far as it can be read."""
+    try:
+        return lock.read_bytes().decode(errors="replace").strip() or "an unknown process"
+    except OSError:
+        return "an unknown process"
 
 
 @contextmanager

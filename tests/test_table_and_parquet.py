@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from fi_core.data import MaxLength, Precision, Row, arrow_schema, conform
-from fi_core.data.table import DestColumn, Destination, TableSpec, Within, Writer, check_table, check_values
+from fi_core.data.table import DestColumn, Destination, TableSpec, Within, Writer, check_table, check_values, quoted
 from fi_core.files import ParquetDestination, ParquetTable, ParquetWriter
 from fi_core.storage import Root
 
@@ -313,3 +313,14 @@ def test_check_values_on_datetimes_without_fractions() -> None:
 def test_check_values_skips_columns_the_table_or_rows_lack() -> None:
     rows = positions((JAN2, "P1", "AAA", 1)).drop_columns(["quantity"])
     assert check_values(Position, mssql(column("quantity", "TINYINT"), column("price", "DECIMAL", precision=18, scale=4)), rows) == []
+
+
+@pytest.mark.parametrize(("dialect", "expected"), [("mssql", "[close]"), ("oracle", '"CLOSE"'), ("parquet", "close")])
+def test_a_column_name_is_quoted_as_its_dialect_holds_it(dialect: Literal["mssql", "oracle", "parquet"], expected: str) -> None:
+    assert quoted("close", dialect) == expected
+
+
+@pytest.mark.parametrize("name", ["a]b", 'a"b', "a b", "1a", ""])
+def test_a_name_that_is_not_an_identifier_is_never_quoted(name: str) -> None:
+    with pytest.raises(ValueError, match="not a column name"):
+        quoted(name, "mssql")

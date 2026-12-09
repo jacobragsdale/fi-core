@@ -1,8 +1,10 @@
 """What the SQL drivers share, knowing no driver: which binds a statement names, how a load's binds are sent, a
 query file's text, a fetched table's names, and how a table's rows bind for a write.
 
-Identifiers in statements are a row's column names, which are Python identifiers, and a table's name, which `identifier`
-checks as a writer opens it, so they are never quoted and never come from data; every value is bound."""
+A statement's column names are always quoted, with `fi_core.data.table.quoted(name, dialect)`, since a Python
+identifier can be a SQL keyword, as `close`, `date`, `level` or `user`. A table's name is never quoted: `identifier`
+checks it as a writer opens it, and the configuration's author chooses it. Neither comes from data; every value is
+bound."""
 
 import json
 import logging

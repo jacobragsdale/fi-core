@@ -180,8 +180,17 @@ def test_a_summary_has_counts_then_a_sample() -> None:
     lines = summary.splitlines()
     assert lines[0] == "3 rows before, 3 after: 0 matched, 0 added, 0 removed, 3 changed (quantity: 3, weight: 3)"
     assert lines[1] == '  changed {"portfolio": "P1", "security_id": "S1"} quantity: 10 -> 11'
-    assert lines[-1] == "  and 4 more"
+    assert lines[-1] == "  and 4 more differences"
     assert len(lines) == 4
+
+
+def test_a_summary_without_a_key_shows_each_added_and_removed_row_whole() -> None:
+    before = pd.DataFrame({"portfolio": ["P1", "P2"], "quantity": [10, 20]})
+    after = pd.DataFrame({"portfolio": ["P1", "P3"], "quantity": [10, 30]})
+
+    lines = diff_frames(before, after, key=()).summary().splitlines()
+
+    assert sorted(lines[1:]) == ['  added {"portfolio": "P3", "quantity": 30}', '  removed {"portfolio": "P2", "quantity": 20}']
 
 
 def test_a_utc_timestamp_is_json_with_its_offset() -> None:

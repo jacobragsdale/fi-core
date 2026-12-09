@@ -8,8 +8,9 @@ written; `.csv` reads every value as text (an empty field is null), so `001234` 
 for every key any record has. Every file answers with every row, whatever a call binds. A root on Azure Data Lake signs in as `credential_kind` says (see `fi_core.storage`).
 
 **Writing.** `write_file` writes a row's table as `.parquet`, `.csv`, `.json`, `.jsonl` or `.xlsx` (the `[excel]`
-extra), by the target's suffix, atomically. Excel keeps no zone, so a datetime is written as the wall time of its
-column's `Zone` (UTC without one).
+extra), by the target's suffix, atomically. `.xlsx` is a report for people: Excel keeps no zone, so a datetime is
+written as the wall time of its column's `Zone` (UTC without one), and it stores every number as a float, so a
+`Decimal` is rounded. Write CSV or Parquet where exact decimals and zones must survive.
 
 **`ParquetTable`** is a dev stand-in for a SQL table (`kind = "parquet-table"`): the four operations of
 `fi_core.data.table.Table` over one file that always has its row's schema. A `ParquetWriter` stages every write and
@@ -127,7 +128,8 @@ def _missing(file: Root, error: OSError) -> bool:
 
 
 def write_file(target: Root, table: pa.Table, row: type[Row]) -> None:
-    """`table`, in `arrow_schema(row)`, as the file `target` names by its suffix, atomically."""
+    """`table`, in `arrow_schema(row)`, as the file `target` names by its suffix, atomically. `.xlsx` is for people to
+    read, without zones and with every number a float; CSV and Parquet keep decimals and zones exactly."""
     name = target.name.lower()
     if name.endswith(".parquet"):
         target.write_arrow_table(table)

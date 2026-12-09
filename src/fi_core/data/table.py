@@ -23,6 +23,23 @@ from fi_core.data.row import Column, Kind, Row, columns
 type Dialect = Literal["mssql", "oracle", "parquet"]
 
 
+def quoted(name: str, dialect: Dialect) -> str:
+    """A column's name as a statement holds it: `[close]` in SQL Server; `"CLOSE"` in Oracle, upper-cased, as Oracle
+    folds a name written without quotes, so a table created either way matches. Quoting lets a name that is a SQL
+    keyword, as `close`, `date`, `level` or `user`, be a column; a Parquet file's names need none. A name is a row's,
+    so a Python identifier, which cannot hold a delimiter."""
+    if not name.isidentifier():
+        msg = f"{name!r} is not a column name: a row names its columns as Python identifiers"
+        raise ValueError(msg)
+    match dialect:
+        case "mssql":
+            return f"[{name}]"
+        case "oracle":
+            return f'"{name.upper()}"'
+        case "parquet":
+            return name
+
+
 @dataclass(frozen=True)
 class Within:
     """Rows whose `column` is at or after `start` and before `end`."""

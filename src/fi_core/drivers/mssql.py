@@ -54,7 +54,7 @@ from pydantic import ConfigDict, ModelWrapValidatorHandler, PrivateAttr, SecretS
 from fi_core.data.dataset import Http
 from fi_core.data.row import Kind, Row, columns, conform
 from fi_core.data.source import Bind, SourceConfig, TooManyRowsError, Transient
-from fi_core.data.table import DestColumn, TableSpec, Within
+from fi_core.data.table import DestColumn, TableSpec, Within, quoted
 from fi_core.drivers import _sql
 from fi_core.drivers._sql import binds_named
 from fi_core.logs import ms_since
@@ -407,9 +407,9 @@ class MssqlTable:
         """The rows equal to `equals`, under `UPDLOCK, HOLDLOCK`, which holds the range they are in, so no other writer
         changes them, or inserts one, until this write ends."""
         found = _sql.declared(self.row, list(equals))
-        where = [f"{column.name} IS NULL" if equals[column.name] is None else f"{column.name} = ?" for column in found]
+        where = [f"{_q(column.name)} IS NULL" if equals[column.name] is None else f"{_q(column.name)} = ?" for column in found]
         binds = [_sql.wall(equals[column.name], column) for column in found if equals[column.name] is not None]
-        names = ", ".join(column.name for column in columns(self.row))
+        names = ", ".join(_q(column.name) for column in columns(self.row))
         sql = f"SELECT {names} FROM {self.name} WITH (UPDLOCK, HOLDLOCK)" + (f" WHERE {' AND '.join(where)}" if where else "")
         table = _read(self.connection, sql, tuple(binds), max_rows=self.max_rows, what=f"the rows of {self.name} to lock")
         conformed, _ = conform(_sql.aware(table, self.row), self.row, name=self.name)
@@ -420,13 +420,13 @@ class MssqlTable:
         binds: list[object] = []
         if within is not None:
             (column,) = _sql.declared(self.row, [within.column])
-            conditions.append(f"t.{column.name} >= ? AND t.{column.name} < ?")
+            conditions.append(f"t.{_q(column.name)} >= ? AND t.{_q(column.name)} < ?")
             binds.extend([_sql.wall(within.start, column), _sql.wall(within.end, column)])
         if matching is not None:
             if not len(matching):
                 return 0  # no row matches none
             self._stage(_MATCH, _sql.distinct(matching))
-            conditions.append(f"EXISTS (SELECT 1 FROM {_MATCH} AS m WHERE {' AND '.join(f't.{name} = m.{name}' for name in matching.column_names)})")
+            conditions.append(f"EXISTS (SELECT 1 FROM {_MATCH} AS m WHERE {' AND '.join(f't.{_q(name)} = m.{_q(name)}' for name in matching.column_names)})")
         where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
         deleted = _execute(self.connection, f"DELETE t FROM {self.name} AS t{where}", binds)
         if matching is not None:
@@ -438,11 +438,11 @@ class MssqlTable:
         if not len(rows):
             return 0
         self._stage(_STAGE, rows)
-        on = " AND ".join(f"t.{name} = s.{name}" for name in key)
+        on = _matching(key)
         values = [name for name in rows.column_names if name not in key]
         updated = 0
         if values:  # every column is the key: a row the table has is upserted already, and only the missing insert
-            updated = _execute(self.connection, f"UPDATE t SET {', '.join(f't.{name} = s.{name}' for name in values)} FROM {self.name} AS t INNER JOIN {_STAGE} AS s ON {on}")
+            updated = _execute(self.connection, f"UPDATE t SET {', '.join(f't.{_q(name)} = s.{_q(name)}' for name in values)} FROM {self.name} AS t INNER JOIN {_STAGE} AS s ON {on}")
         inserted = self._insert_missing(rows.column_names, on)
         _execute(self.connection, f"DROP TABLE {_STAGE}")
         if values:
@@ -454,7 +454,7 @@ class MssqlTable:
         if not len(rows):
             return 0
         self._stage(_STAGE, rows)
-        inserted = self._insert_missing(rows.column_names, " AND ".join(f"t.{name} = s.{name}" for name in key))
+        inserted = self._insert_missing(rows.column_names, _matching(key))
         _execute(self.connection, f"DROP TABLE {_STAGE}")
         return inserted
 
@@ -468,7 +468,7 @@ class MssqlTable:
     def _insert(self, into: str, rows: pa.Table) -> int:
         """Insert `rows`, typed as `self.row` declares, into `into`, and the rows its statements counted."""
         found, values = _sql.for_binding(rows, self.row)
-        statement = f"INSERT INTO {into} ({', '.join(column.name for column in found)}) VALUES ({', '.join('?' * len(found))})"
+        statement = f"INSERT INTO {into} ({', '.join(_q(column.name) for column in found)}) VALUES ({', '.join('?' * len(found))})"
         kinds = [_sql.kind_of(column) for column in found]
         with closing(self.connection.cursor()) as cursor:
             return sum(send(cursor, kinds, statement, part) for part in _sql.slices(values))
@@ -477,7 +477,7 @@ class MssqlTable:
         """Stage `rows` in the `#temp` table `stage`, shaped from this table, and counted by the server: the stage is
         this session's alone, so its count is exactly the rows staged, as a batch's rowcount, which counts only the
         last of rows run one by one, is not."""
-        _execute(self.connection, f"SELECT TOP 0 {', '.join(rows.column_names)} INTO {stage} FROM {self.name}")
+        _execute(self.connection, f"SELECT TOP 0 {', '.join(map(_q, rows.column_names))} INTO {stage} FROM {self.name}")
         self._insert(stage, rows)
         with closing(self.connection.cursor()) as cursor:
             cursor.execute(f"SELECT COUNT_BIG(*) FROM {stage}")
@@ -485,11 +485,20 @@ class MssqlTable:
         _sql.check_count(f"staging for {self.name}", len(rows), int(str(counted[0])) if isinstance(counted, Sequence) else 0)
 
     def _insert_missing(self, names: Sequence[str], on: str) -> int:
-        listed = ", ".join(names)
-        selected = ", ".join(f"s.{name}" for name in names)
+        listed = ", ".join(map(_q, names))
+        selected = ", ".join(f"s.{_q(name)}" for name in names)
         return _execute(
             self.connection, f"INSERT INTO {self.name} ({listed}) SELECT {selected} FROM {_STAGE} AS s WHERE NOT EXISTS (SELECT 1 FROM {self.name} AS t WITH (UPDLOCK, HOLDLOCK) WHERE {on})"
         )
+
+
+def _q(name: str) -> str:
+    return quoted(name, "mssql")
+
+
+def _matching(key: Sequence[str]) -> str:
+    """The condition that a table row `t` and a staged row `s` share a key."""
+    return " AND ".join(f"t.{_q(name)} = s.{_q(name)}" for name in key)
 
 
 def _column(row: Sequence[object]) -> DestColumn:

@@ -451,7 +451,7 @@ def test_an_insert_binds_positions_wall_times_in_their_zone_and_a_boolean_as_its
     assert table(server).insert(prices({})) == 1
 
     statement, rows = server.log[-1]
-    assert statement == "INSERT INTO wh.prices (day, security_id, price, side, stamped, active, note) VALUES (:1, :2, :3, :4, :5, :6, :7)"
+    assert statement == 'INSERT INTO wh.prices ("DAY", "SECURITY_ID", "PRICE", "SIDE", "STAMPED", "ACTIVE", "NOTE") VALUES (:1, :2, :3, :4, :5, :6, :7)'
     assert rows == [(date(2026, 7, 2), "XS1", Decimal("101.5000"), "bid", wall(2026, 7, 2, 16), 1, None)]  # 15:00 UTC is 16:00 BST
 
 
@@ -480,10 +480,33 @@ def test_an_upsert_merges_each_row_from_dual() -> None:
     assert table(server).upsert(prices({}, {"security_id": "XS2"})) == 2
 
     statement = server.log[-1][0]
-    assert statement.startswith("MERGE INTO wh.prices t USING (SELECT :1 AS day, :2 AS security_id, :3 AS price")
-    assert "ON (t.day = s.day AND t.security_id = s.security_id)" in statement
-    assert "WHEN MATCHED THEN UPDATE SET t.price = s.price, t.side = s.side, t.stamped = s.stamped, t.active = s.active, t.note = s.note" in statement
-    assert statement.endswith("WHEN NOT MATCHED THEN INSERT (day, security_id, price, side, stamped, active, note) VALUES (s.day, s.security_id, s.price, s.side, s.stamped, s.active, s.note)")
+    assert statement.startswith('MERGE INTO wh.prices t USING (SELECT :1 AS "DAY", :2 AS "SECURITY_ID", :3 AS "PRICE"')
+    assert 'ON (t."DAY" = s."DAY" AND t."SECURITY_ID" = s."SECURITY_ID")' in statement
+    assert 'WHEN MATCHED THEN UPDATE SET t."PRICE" = s."PRICE", t."SIDE" = s."SIDE", t."STAMPED" = s."STAMPED", t."ACTIVE" = s."ACTIVE", t."NOTE" = s."NOTE"' in statement
+    assert statement.endswith(
+        'WHEN NOT MATCHED THEN INSERT ("DAY", "SECURITY_ID", "PRICE", "SIDE", "STAMPED", "ACTIVE", "NOTE") VALUES (s."DAY", s."SECURITY_ID", s."PRICE", s."SIDE", s."STAMPED", s."ACTIVE", s."NOTE")'
+    )
+
+
+class Bar(Row):
+    date: date
+    close: float
+    level: int
+
+
+def test_a_column_named_by_a_keyword_is_quoted_upper_case_in_every_statement() -> None:
+    server = Server()
+    rows, _ = conform(pa.table({"date": [date(2026, 7, 2)], "close": [101.5], "level": [1]}), Bar, name="bars")
+    bars = OracleWriter(Connection(server), 1_000).table("wh.bars", Bar, ("date",))
+
+    bars.upsert(rows)
+
+    assert server.log[-1][0] == (
+        'MERGE INTO wh.bars t USING (SELECT :1 AS "DATE", :2 AS "CLOSE", :3 AS "LEVEL" FROM dual) s ON (t."DATE" = s."DATE")'
+        ' WHEN MATCHED THEN UPDATE SET t."CLOSE" = s."CLOSE", t."LEVEL" = s."LEVEL"'
+        ' WHEN NOT MATCHED THEN INSERT ("DATE", "CLOSE", "LEVEL") VALUES (s."DATE", s."CLOSE", s."LEVEL")'
+    )
+    assert server.log[0][1] == {"owner": "WH", "name": "BARS"}  # the catalog is asked by name, as text, never quoted
 
 
 def test_an_upsert_into_a_table_whose_every_column_is_its_key_counts_every_row() -> None:
@@ -520,7 +543,7 @@ def test_a_delete_by_values_within_bounds_binds_each_distinct_row_and_the_bounds
 
     assert table(server).delete(within=within, matching=pa.table({"security_id": ["XS1", "XS1", "XS2"]})) == 3
 
-    assert server.log[-1][0] == "DELETE FROM wh.prices WHERE security_id = :1 AND stamped >= :2 AND stamped < :3"
+    assert server.log[-1][0] == 'DELETE FROM wh.prices WHERE "SECURITY_ID" = :1 AND "STAMPED" >= :2 AND "STAMPED" < :3'
     assert sorted(server.batches[-1], key=str) == [("XS1", wall(2026, 7, 2), wall(2026, 7, 3)), ("XS2", wall(2026, 7, 2), wall(2026, 7, 3))]  # midnight in London
 
 
@@ -531,7 +554,7 @@ def test_a_delete_within_bounds_alone_and_of_everything() -> None:
     assert table(server).delete() == 4
     assert table(server).delete(matching=pa.table({"security_id": pa.array([], pa.string())})) == 0
 
-    assert server.log == [("DELETE FROM wh.prices WHERE day >= :1 AND day < :2", [date(2026, 7, 1), date(2026, 7, 2)]), ("DELETE FROM wh.prices", [])]
+    assert server.log == [('DELETE FROM wh.prices WHERE "DAY" >= :1 AND "DAY" < :2', [date(2026, 7, 1), date(2026, 7, 2)]), ("DELETE FROM wh.prices", [])]
 
 
 def test_locked_rows_are_read_with_the_table_locked_and_as_the_row() -> None:
@@ -551,7 +574,10 @@ def test_locked_rows_are_read_with_the_table_locked_and_as_the_row() -> None:
     found = table(server).locked(day=date(2026, 7, 2), note=None, security_id="XS1")
 
     assert server.log[0] == ("LOCK TABLE wh.prices IN SHARE ROW EXCLUSIVE MODE", [])
-    assert server.log[1] == ("SELECT day, security_id, price, side, stamped, active, note FROM wh.prices WHERE day = :1 AND note IS NULL AND security_id = :2", [date(2026, 7, 2), "XS1"])
+    assert server.log[1] == (
+        'SELECT "DAY", "SECURITY_ID", "PRICE", "SIDE", "STAMPED", "ACTIVE", "NOTE" FROM wh.prices WHERE "DAY" = :1 AND "NOTE" IS NULL AND "SECURITY_ID" = :2',
+        [date(2026, 7, 2), "XS1"],
+    )
     assert found.to_pylist()[0]["stamped"] == datetime(2026, 7, 2, 15, tzinfo=UTC)
 
 

@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 from collections.abc import Generator
 from pathlib import Path
 
@@ -9,7 +10,7 @@ import pytest
 from fi_job_contract.manifest import RepoManifest, load_manifest
 
 from fi_core import logs
-from fi_core.errors import ContractError, InvalidData
+from fi_core.errors import ContractError, InvalidData, NotReady, RunError
 from fi_core.manifest import extract_required_vars, repo_name, repo_root, write_manifest
 from fi_core.testing import check_imports
 
@@ -73,11 +74,49 @@ def test_a_json_record_carries_bound_fields_its_extras_and_its_error() -> None:
     assert "Traceback" in entry["traceback"]
 
 
-def test_text_appends_extras_as_json() -> None:
-    line = logs.TextFormatter().format(record("loaded", rows=3))
+def test_a_text_line_is_time_level_message_and_fields_without_the_bound_ones_or_the_logger() -> None:
+    logs.bind(run_id="r1")
+    with logs.fields(portfolio="P1"):
+        line = logs.TextFormatter().format(record("loaded", dataset="prices", rows=3, note="two words"))
 
-    assert line.split(" fi_core.test: ")[1].startswith("loaded {")
-    assert json.loads(line.split("loaded ", 1)[1])["rows"] == 3
+    time, rest = line.split(" ", 1)
+    assert re.fullmatch(r"\d\d:\d\d:\d\d", time)
+    assert rest == 'INFO loaded portfolio=P1 dataset=prices rows=3 note="two words"'
+
+
+def test_a_text_line_ends_with_the_traceback() -> None:
+    try:
+        msg = "bad prices"
+        raise ValueError(msg)  # noqa: TRY301 -- the error the record shows
+    except ValueError as error:
+        failed = record("load failed")
+        failed.exc_info = (type(error), error, error.__traceback__)
+
+    first, *rest = logs.TextFormatter().format(failed).splitlines()
+
+    assert first.endswith(" INFO load failed")
+    assert rest[0] == "Traceback (most recent call last):"
+    assert rest[-1] == "ValueError: bad prices"
+
+
+def test_an_outcome_is_one_warning_line_with_its_notes(caplog: pytest.LogCaptureFixture) -> None:
+    error = NotReady("prices have not landed")
+    error.add_note("as of 2026-11-05")
+
+    logs.failure(logging.getLogger("fi_core.test"), "run stopped", error)
+
+    (logged,) = caplog.records
+    assert (logged.levelname, logged.getMessage(), logged.exc_info) == ("WARNING", "run stopped: prices have not landed; as of 2026-11-05", None)
+
+
+@pytest.mark.parametrize("error", [RunError("a bug"), KeyError("price")], ids=["exit-1", "plain"])
+def test_a_bug_is_an_error_with_its_traceback(caplog: pytest.LogCaptureFixture, error: BaseException) -> None:
+    logs.failure(logging.getLogger("fi_core.test"), "run failed", error)
+
+    (logged,) = caplog.records
+    assert (logged.levelname, logged.getMessage()) == ("ERROR", "run failed")
+    assert isinstance(logged.exc_info, tuple)
+    assert logged.exc_info[1] is error
 
 
 def test_timed_logs_once_the_block_ends_with_what_it_adds(caplog: pytest.LogCaptureFixture) -> None:
