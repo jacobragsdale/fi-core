@@ -83,6 +83,10 @@ def less(left: Values, right: object) -> Values:
     return _values("less", left, right)
 
 
+def less_equal(left: Values, right: object) -> Values:
+    return _values("less_equal", left, right)
+
+
 def abs_of(values: Values) -> Values:
     return _values("abs", values)
 

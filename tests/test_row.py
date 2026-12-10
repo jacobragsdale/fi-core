@@ -3,9 +3,11 @@ refuses."""
 
 import io
 import pickle
+import re
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Annotated, Literal
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -13,9 +15,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from pandas.testing import assert_frame_equal
-from pydantic import AfterValidator, Field, field_validator
+from pydantic import AfterValidator, Field, StringConstraints, field_validator
 
-from fi_core.data import MaxLength, Precision, Row, RowError, Zone, arrow_schema, conform, decimal, empty, frame, to_models
+from fi_core.data import Id, MaxLength, Precision, Row, RowError, RunId, Zone, arrow_schema, columns, conform, decimal, empty, frame, to_models
 from fi_core.errors import InvalidData, SchemaError
 
 
@@ -406,6 +408,132 @@ def test_a_rule_fails_its_row_and_a_transforming_validator_makes_the_column() ->
     assert dropped["reason"].tolist() == [
         "p.qty at item_id 'B': Input should be greater than 0 (got Decimal('-2.0000')); p.weight at item_id 'B': Input should be greater than or equal to 0 (got -1.0)"
     ]
+
+
+class Compiled(Row):
+    item_id: Id
+    run_id: RunId
+    count: Annotated[int, Field(gt=0, le=10)] | None
+    rate: Annotated[float, Field(ge=-1.0, lt=1.0)]
+    amount: Annotated[Decimal, Precision(18, 4)] = Field(gt=Decimal("0.00005"), le=Decimal("100.0000"))
+    day: Annotated[date, Field(ge=date(2026, 1, 1), lt=date(2027, 1, 1))]
+    at: Annotated[datetime, Field(ge=datetime(2026, 1, 1, 9, 0, tzinfo=ZoneInfo("America/New_York")))]
+    ticker: Annotated[str, MaxLength(5)] = Field(min_length=2, max_length=4, pattern=r"^[A-Z]+$")
+    compiled_re: Annotated[str, StringConstraints(pattern=re.compile(r"^[a-z]+$"))]
+    note: Annotated[str, Field(description="metadata only")] | None = None
+
+
+def test_declarative_constraints_compile_to_arrow_without_pydantic_rules() -> None:
+    by_name = {column.name: column for column in columns(Compiled)}
+
+    assert all(not column.rules for column in by_name.values())
+    assert not by_name["note"].checks
+    assert by_name["item_id"].checks
+    assert by_name["run_id"].checks
+    assert by_name["amount"].checks
+
+
+def test_compiled_bounds_lengths_and_patterns_accept_boundaries_and_reject_outside() -> None:
+    valid = pa.table(
+        {
+            "item_id": ["A", "x" * 64],
+            "run_id": ["run-1", "A.b_2"],
+            "count": pa.array([1, None], pa.int64()),
+            "rate": [-1.0, 0.99],
+            "amount": pa.array([Decimal("0.0001"), Decimal("100.0000")], pa.decimal128(18, 4)),
+            "day": [date(2026, 1, 1), date(2026, 12, 31)],
+            "at": [datetime(2026, 1, 1, 14, 0, tzinfo=UTC), datetime(2026, 6, 1, 0, 0, tzinfo=UTC)],
+            "ticker": ["AB", "ABCD"],
+            "compiled_re": ["abc", "z"],
+            "note": pa.array([None, "ok"], pa.string()),
+        }
+    )
+    assert conform(valid, Compiled, name="c")[0].num_rows == 2
+    assert conform(valid.slice(0, 0), Compiled, name="c")[0].num_rows == 0
+
+    failing = pa.table(
+        {
+            "item_id": ["", "x" * 65],
+            "run_id": ["!bad", "ok"],
+            "count": [0, 11],
+            "rate": [-1.01, 1.0],
+            "amount": pa.array([Decimal("0.0000"), Decimal("100.0001")], pa.decimal128(18, 4)),
+            "day": [date(2025, 12, 31), date(2027, 1, 1)],
+            "at": [datetime(2026, 1, 1, 13, 59, 59, tzinfo=UTC), datetime(2026, 1, 1, 14, 0, tzinfo=UTC)],
+            "ticker": ["A", "ab"],
+            "compiled_re": ["ABC", "ok"],
+            "note": pa.array([None, None], pa.string()),
+        }
+    )
+    kept, dropped = conform(failing, Compiled, name="c", on_invalid="drop")
+
+    assert kept.num_rows == 0
+    row0, row1 = dropped["reason"].tolist()
+    assert "c.item_id at row 0: String should have at least 1 character (got '')" in row0
+    assert "c.run_id at row 0: String should match pattern" in row0
+    assert "c.count at row 0: Input should be greater than 0 (got 0)" in row0
+    assert "c.rate at row 0: Input should be greater than or equal to -1.0 (got -1.01)" in row0
+    assert "c.amount at row 0: Input should be greater than 0.00005 (got Decimal('0.0000'))" in row0
+    assert "c.day at row 0: Input should be greater than or equal to 2026-01-01" in row0
+    assert "c.at at row 0: Input should be greater than or equal to 2026-01-01T09:00:00-05:00" in row0
+    assert "c.ticker at row 0: String should have at least 2 characters (got 'A')" in row0
+    assert "c.compiled_re at row 0: String should match pattern '^[a-z]+$' (got 'ABC')" in row0
+    assert "c.item_id at row 1: String should have at most 64 characters" in row1
+    assert "c.count at row 1: Input should be less than or equal to 10 (got 11)" in row1
+    assert "c.rate at row 1: Input should be less than 1.0 (got 1.0)" in row1
+    assert "c.amount at row 1: Input should be less than or equal to 100.0000 (got Decimal('100.0001'))" in row1
+    assert "c.day at row 1: Input should be less than 2027-01-01" in row1
+    assert "c.ticker at row 1: String should match pattern '^[A-Z]+$' (got 'ab')" in row1
+
+
+class Fallbacks(Row):
+    hex_prop: Annotated[str, StringConstraints(pattern=r"^\p{ASCII_Hex_Digit}+$")]
+    ignore_case: Annotated[str, StringConstraints(pattern=re.compile(r"^[a-z]+$", re.IGNORECASE))]
+    trimmed: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2)]
+    mixed_order: Annotated[str, AfterValidator(str.strip), Field(min_length=2)]
+    step: Annotated[int, Field(multiple_of=5)]
+    wide_bound: Annotated[int, Field(lt=10**20)]
+    wide_decimal: Annotated[Decimal, Precision(38, 4)] = Field(gt=Decimal("0.00005"))
+    float_decimal_bound: Annotated[Decimal, Precision(18, 4)] = Field(gt=0.5)
+    lit_len: Annotated[Literal["a", "bb"], Field(min_length=2)]
+
+
+def test_uncompilable_or_transforming_constraints_fall_back_to_pydantic() -> None:
+    by_name = {column.name: column for column in columns(Fallbacks)}
+    assert all(column.rules and not column.checks for column in by_name.values())
+
+    rows = pa.table(
+        {
+            "hex_prop": ["deadbeef", "xyz"],
+            "ignore_case": ["AbC", "123"],
+            "trimmed": ["  hi  ", " a "],
+            "mixed_order": ["  ok  ", "  x  "],
+            "step": [10, 7],
+            "wide_bound": [1, 2],
+            "wide_decimal": pa.array([Decimal("0.0001"), Decimal("0.0000")], pa.decimal128(38, 4)),
+            "float_decimal_bound": pa.array([Decimal("1.0000"), Decimal("0.5000")], pa.decimal128(18, 4)),
+            "lit_len": ["bb", "a"],
+        }
+    )
+    kept, dropped = conform(rows, Fallbacks, name="f", on_invalid="drop")
+
+    assert kept.to_pylist() == [
+        {
+            "hex_prop": "deadbeef",
+            "ignore_case": "AbC",
+            "trimmed": "hi",
+            "mixed_order": "ok",
+            "step": 10,
+            "wide_bound": 1,
+            "wide_decimal": Decimal("0.0001"),
+            "float_decimal_bound": Decimal("1.0000"),
+            "lit_len": "bb",
+        }
+    ]
+    assert len(dropped) == 1
+    reason = dropped["reason"][0]
+    for field_name in ("hex_prop", "ignore_case", "trimmed", "mixed_order", "step", "wide_decimal", "float_decimal_bound", "lit_len"):
+        assert f"f.{field_name} at row 1:" in reason
 
 
 def test_drop_finds_exactly_the_bad_values_among_many_by_bisection() -> None:

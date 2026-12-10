@@ -24,27 +24,30 @@ type exactly, Arrow-backed where none does, and never `object`.
 | `Decimal` with `Precision(p, s)` | `decimal128(p, s)` | `ArrowDtype(decimal128(p, s))` |
 
 `conform` is the boundary. Arrow converts types, in one matrix that converts only where nothing is lost; vectorized
-masks check nulls, `MaxLength`, `Literal` membership and keys; and pydantic checks rules, on the columns whose field
-declares one (`Field(gt=0)`, `StringConstraints`, `AfterValidator`), its output becoming the column. A row whose values
-fail is found by bisecting the same conversion that failed, so the slow path cannot disagree with the fast one.
+masks check nulls, `MaxLength`, `Literal` membership, compiled bounds, lengths and regex patterns, and keys; and
+pydantic checks any remaining rules (`AfterValidator`, transforming constraints), its output becoming the column. A row
+whose values fail is found by bisecting the same conversion that failed, so the slow path cannot disagree with the fast
+one.
 
 Field validators (`@field_validator`, `@model_validator`) are refused: put rules in the annotation. `Row`'s own surface
 is `of` alone, so a column may be named `columns` or `empty`; pydantic still reserves `schema`, `copy`, `json`, `dict`,
 `validate`, `construct` and `from_orm`, which a source renames, as `rename={"schema": "schema_name"}`."""
 
 import functools
+import math
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_EVEN, Decimal
 from types import NoneType, UnionType
-from typing import Annotated, Literal, TypeAliasType, Union, cast, get_args, get_origin, override
+from typing import Annotated, Literal, TypeAliasType, Union, assert_never, cast, get_args, get_origin, override
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, StringConstraints, TypeAdapter, ValidationError
 from pydantic.fields import FieldInfo
 
 from fi_core import _arrow
@@ -65,8 +68,33 @@ MAX_PRECISION = 38
 """The most digits a decimal holds, in SQL Server and Oracle alike."""
 SAFE_INT = 2**53
 """The largest integer a float holds exactly: a float converts to an `int` only within it."""
+_MIN_INT64 = -(2**63)
+_MAX_INT64 = 2**63 - 1
 _OFFSET = r"([Zz]|[+-]\d{2}(:?\d{2})?)$"
 _MARKERS = (Precision, MaxLength, Zone)
+type _BoundOp = Literal["gt", "ge", "lt", "le"]
+_BOUND_OPS: dict[str, tuple[_BoundOp, str]] = {"Gt": ("gt", "gt"), "Ge": ("ge", "ge"), "Lt": ("lt", "lt"), "Le": ("le", "le")}
+
+
+@dataclass(frozen=True)
+class _Bound:
+    op: _BoundOp
+    limit: object
+    scalar: pa.Scalar
+
+
+@dataclass(frozen=True)
+class _Length:
+    minimum: int | None = None
+    maximum: int | None = None
+
+
+@dataclass(frozen=True)
+class _Pattern:
+    pattern: str
+
+
+type _Check = _Bound | _Length | _Pattern
 
 
 class RowError(TypeError):
@@ -113,8 +141,10 @@ class Column:
     """The zone of the column's naive values; None: a naive value is refused."""
     categories: tuple[str, ...] = ()
     """A `Literal`'s values, in declared order, which is their order."""
+    checks: tuple[_Check, ...] = ()
+    """Declarative constraints compiled to Arrow compute, checked alongside `MaxLength`."""
     rules: bool = False
-    """The field carries pydantic constraints, which `conform` checks after the types."""
+    """The field carries pydantic rules that Arrow does not compile, checked via `TypeAdapter`."""
 
 
 @functools.cache
@@ -158,7 +188,7 @@ def _column(row: type[Row], name: str, info: FieldInfo) -> Column:
     where = f"{row.__name__}.{name}"
     base, nullable, inner = _unwrap(info.annotation, where)
     metadata = [*inner, *info.metadata]
-    rules = any(not isinstance(item, _MARKERS) for item in metadata)
+    extra_rules = _rule_metadata(metadata)
     required = info.is_required()
     if get_origin(base) is Literal:
         values = get_args(base)
@@ -168,7 +198,7 @@ def _column(row: type[Row], name: str, info: FieldInfo) -> Column:
         if markers := [item for item in metadata if isinstance(item, _MARKERS)]:
             msg = f"{where}: {markers[0]!r} does not apply to a Literal column"
             raise RowError(msg)
-        return Column(name, "literal", nullable, pa.dictionary(pa.int32(), pa.string(), ordered=True), required, categories=cast("tuple[str, ...]", values), rules=rules)
+        return Column(name, "literal", nullable, pa.dictionary(pa.int32(), pa.string(), ordered=True), required, categories=cast("tuple[str, ...]", values), rules=bool(extra_rules))
     kind = _KINDS.get(base)
     if kind is None:
         hint = ": use datetime, and Zone for naive values" if "Datetime" in getattr(base, "__name__", "") else ""
@@ -194,7 +224,119 @@ def _column(row: type[Row], name: str, info: FieldInfo) -> Column:
     if arrow_type is None:
         msg = f"{where}: a Decimal column names its precision and scale, as Annotated[Decimal, Precision(18, 4)]"
         raise RowError(msg)
-    return Column(name, kind, nullable, arrow_type, required, max_length=max_length, zone=zone, rules=rules)
+    compiled = _compile_checks(kind, arrow_type, extra_rules)
+    checks, rules = ((), True) if compiled is None else (compiled, False)
+    return Column(name, kind, nullable, arrow_type, required, max_length=max_length, zone=zone, checks=checks, rules=rules)
+
+
+def _rule_metadata(metadata: Sequence[object]) -> list[object]:
+    """Every non-marker metadata item on a field, unpacking nested `FieldInfo` from `Annotated[..., Field(...)] | None`."""
+    found: list[object] = []
+    for item in metadata:
+        if isinstance(item, _MARKERS):
+            continue
+        if isinstance(item, FieldInfo):
+            found.extend(_rule_metadata(item.metadata))
+        else:
+            found.append(item)
+    return found
+
+
+def _compile_checks(kind: Kind, arrow_type: pa.DataType, items: Sequence[object]) -> tuple[_Check, ...] | None:
+    """Compile declarative pydantic constraints to Arrow checks; returns None when any item needs pydantic."""
+    if not items:
+        return ()
+    compiled: list[_Check] = []
+    for item in items:
+        added = _compile_item(kind, arrow_type, item)
+        if added is None:
+            return None
+        compiled.extend(added)
+    return tuple(compiled)
+
+
+def _compile_item(kind: Kind, arrow_type: pa.DataType, item: object) -> tuple[_Check, ...] | None:  # noqa: PLR0911 -- one return per metadata shape
+    if isinstance(item, StringConstraints):
+        return _compile_string_constraints(kind, item)
+    module, type_name = type(item).__module__, type(item).__name__
+    if module == "annotated_types":
+        if (found := _BOUND_OPS.get(type_name)) is not None:
+            op, attr = found
+            limit = getattr(item, attr)
+            scalar = _bound_scalar(limit, kind, arrow_type)
+            return (_Bound(op, limit, scalar),) if scalar is not None else None
+        if type_name == "MinLen" and kind == "str" and type(minimum := getattr(item, "min_length", None)) is int:
+            return (_Length(minimum=minimum),)
+        if type_name == "MaxLen" and kind == "str" and type(maximum := getattr(item, "max_length", None)) is int:
+            return (_Length(maximum=maximum),)
+        return None
+    if module.startswith("pydantic.") and type_name == "_PydanticGeneralMetadata" and kind == "str":
+        attrs = vars(item)
+        if attrs.keys() == {"pattern"}:
+            compiled = _compile_pattern(attrs["pattern"])
+            return (compiled,) if compiled is not None else None
+    return None
+
+
+def _compile_string_constraints(kind: Kind, item: StringConstraints) -> tuple[_Check, ...] | None:
+    if kind != "str" or any((item.strip_whitespace, item.to_upper, item.to_lower, item.strict, item.ascii_only)):
+        return None
+    checks: list[_Check] = []
+    if item.min_length is not None or item.max_length is not None:
+        checks.append(_Length(item.min_length, item.max_length))
+    if item.pattern is not None:
+        compiled = _compile_pattern(item.pattern)
+        if compiled is None:
+            return None
+        checks.append(compiled)
+    return tuple(checks)
+
+
+def _compile_pattern(pattern: object) -> _Pattern | None:
+    if isinstance(pattern, re.Pattern):
+        if pattern.flags & ~re.UNICODE or not isinstance(pattern.pattern, str):
+            return None
+        text = pattern.pattern
+    elif isinstance(pattern, str):
+        text = pattern
+    else:
+        return None
+    try:
+        _arrow.matches(pa.array([""], pa.string()), text)
+    except pa.ArrowInvalid:
+        return None  # syntax RE2 refuses (e.g. lookarounds): fall back to pydantic
+    return _Pattern(text)
+
+
+def _bound_scalar(limit: object, kind: Kind, arrow_type: pa.DataType) -> pa.Scalar | None:
+    match kind:
+        case "int" if type(limit) is int and _MIN_INT64 <= limit <= _MAX_INT64:
+            return pa.scalar(limit, pa.int64())
+        case "float" if (type(limit) is int and abs(limit) <= SAFE_INT) or (type(limit) is float and math.isfinite(limit)):
+            return pa.scalar(float(limit), pa.float64())
+        case "decimal" if type(limit) is int or (isinstance(limit, Decimal) and limit.is_finite()):
+            return _decimal_scalar(limit if isinstance(limit, Decimal) else Decimal(limit), cast("pa.Decimal128Type", arrow_type))
+        case "date" if type(limit) is date:
+            return pa.scalar(limit, pa.date32())
+        case "datetime" if isinstance(limit, datetime) and limit.tzinfo is not None:
+            return pa.scalar(limit.astimezone(UTC), pa.timestamp("us", tz="UTC"))
+        case _:
+            return None
+
+
+def _decimal_scalar(value: Decimal, column_type: pa.Decimal128Type) -> pa.Scalar | None:
+    normalized = value.normalize()
+    _, digits, exponent = normalized.as_tuple()
+    if not isinstance(exponent, int):  # pragma: no cover -- caller checked is_finite()
+        return None
+    scale = max(0, -exponent)
+    int_digits = max(0, len(digits) + exponent)
+    precision = max(1, int_digits + scale)
+    common_scale = max(column_type.scale, scale)
+    common_precision = max(column_type.precision - column_type.scale, int_digits) + common_scale
+    if precision > MAX_PRECISION or common_precision > MAX_PRECISION:
+        return None
+    return pa.scalar(normalized, pa.decimal128(precision, scale))
 
 
 @functools.cache
@@ -559,6 +701,14 @@ def _parsed_datetimes(values: pa.Array, column: Column, naive: Naive) -> pa.Arra
     return _arrow_if_else(cast("pa.Array", aware), instants, walls)
 
 
+_BOUND_FAIL: dict[_BoundOp, tuple[Callable[[_arrow.Values, object], _arrow.Values], str]] = {
+    "gt": (_arrow.less_equal, "greater than"),
+    "ge": (_arrow.less, "greater than or equal to"),
+    "lt": (_arrow.greater_equal, "less than"),
+    "le": (_arrow.greater, "less than or equal to"),
+}
+
+
 def _check_limits(declared: Sequence[Column], converted: dict[str, pa.Array], key: Sequence[str], fail: Callable[[int, str, str], None]) -> None:
     for column in declared:
         values = converted[column.name]
@@ -566,10 +716,48 @@ def _check_limits(declared: Sequence[Column], converted: dict[str, pa.Array], ke
             why = "is null, and the key may have no null" if column.name in key else "is null, and the field may not be"
             for i in np.flatnonzero(_mask(_arrow.is_null(values))):
                 fail(int(i), column.name, why)
-        if column.max_length is not None and len(values):
-            lengths = _arrow.utf8_length(values)
-            for i in np.flatnonzero(_mask(_arrow.fill_null(_arrow.greater(lengths, column.max_length), value=False))):
-                fail(int(i), column.name, f"{values[int(i)].as_py()!r} is {lengths[int(i)].as_py()} characters, more than its MaxLength({column.max_length})")
+        if not len(values):
+            continue
+        lengths = _arrow.utf8_length(values) if column.max_length is not None or any(isinstance(check, _Length) for check in column.checks) else None
+        if column.max_length is not None and lengths is not None:
+            bad = _arrow.fill_null(_arrow.greater(lengths, column.max_length), value=False)
+            if _arrow.any_true(bad):
+                for i in np.flatnonzero(_mask(bad)):
+                    fail(int(i), column.name, f"{values[int(i)].as_py()!r} is {lengths[int(i)].as_py()} characters, more than its MaxLength({column.max_length})")
+        for check in column.checks:
+            _run_check(column.name, values, lengths, check, fail)
+
+
+def _report_bad(bad: _arrow.Values, name: str, values: pa.Array, message: Callable[[object], str], fail: Callable[[int, str, str], None]) -> None:
+    if _arrow.any_true(bad):
+        for i in np.flatnonzero(_mask(bad)):
+            fail(int(i), name, message(values[int(i)].as_py()))
+
+
+def _run_check(name: str, values: pa.Array, lengths: _arrow.Values | None, check: _Check, fail: Callable[[int, str, str], None]) -> None:
+    match check:
+        case _Bound(op=op, limit=limit, scalar=scalar):
+            compare, phrase = _BOUND_FAIL[op]
+            label = _format_limit(limit)
+            _report_bad(_arrow.fill_null(compare(values, scalar), value=False), name, values, lambda got: f"Input should be {phrase} {label} (got {got!r})", fail)
+        case _Length(minimum=minimum, maximum=maximum):
+            if lengths is not None:
+                if minimum is not None:
+                    unit = "character" if minimum == 1 else "characters"
+                    _report_bad(_arrow.fill_null(_arrow.less(lengths, minimum), value=False), name, values, lambda got: f"String should have at least {minimum} {unit} (got {got!r})", fail)
+                if maximum is not None:
+                    unit = "character" if maximum == 1 else "characters"
+                    _report_bad(_arrow.fill_null(_arrow.greater(lengths, maximum), value=False), name, values, lambda got: f"String should have at most {maximum} {unit} (got {got!r})", fail)
+        case _Pattern(pattern=pattern):
+            _report_bad(_arrow.fill_null(_arrow.invert(_arrow.matches(values, pattern)), value=False), name, values, lambda got: f"String should match pattern {pattern!r} (got {got!r})", fail)
+        case _:  # pragma: no cover -- exhaustive over `_Check`
+            assert_never(check)
+
+
+def _format_limit(limit: object) -> str:
+    if isinstance(limit, datetime):
+        return limit.isoformat().replace("+00:00", "Z")
+    return str(limit)
 
 
 def _mask(values: _arrow.Values) -> np.ndarray:
