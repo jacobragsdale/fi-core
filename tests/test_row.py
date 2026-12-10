@@ -359,6 +359,20 @@ def test_a_literal_outside_its_values_fails_its_row() -> None:
         conform(pa.table({"grade": pa.array(["top"])}), Graded, name="t")
 
 
+def test_a_non_string_literal_column_names_its_allowed_values() -> None:
+    with pytest.raises(SchemaError, match=r"cannot become literal \(\['low', 'mid', 'high'\]\)"):
+        conform(pa.table({"grade": pa.array([1, 2])}), Graded, name="t")
+
+
+def test_a_literal_dictionary_with_matching_categories_keeps_its_values_and_nulls() -> None:
+    canonical = conform(pa.table({"grade": pa.array(["high", None, "low"])}), Graded, name="t")[0]
+    from_arrow = conform(canonical, Graded, name="t")[0]
+    from_pandas = conform(frame(canonical), Graded, name="t")[0]
+
+    assert from_arrow.equals(canonical)
+    assert from_pandas.equals(canonical)
+
+
 def test_a_null_column_becomes_nulls_of_the_type() -> None:
     assert conform(pa.table({"grade": pa.nulls(2)}), Graded, name="t")[0]["grade"].to_pylist() == [None, None]
 
@@ -430,6 +444,27 @@ def test_every_row_sharing_a_key_fails_and_none_wins() -> None:
     assert dropped["reason"].tolist() == ["items at item_id 'A': 2 rows share its key (item_id)"] * 2
 
 
+def test_a_composite_key_checks_only_rows_that_passed_earlier_rules() -> None:
+    class Pair(Row):
+        desk: str
+        item_id: str
+        score: float
+
+    rows = pa.table({"desk": ["D1", "D1", "D1", "D2"], "item_id": ["A", "A", "A", "B"], "score": ["bad", "1.0", "2.0", "3.0"]})
+
+    kept, dropped = conform(rows, Pair, name="pairs", key=("desk", "item_id"), on_invalid="drop")
+
+    assert kept.to_pylist() == [{"desk": "D2", "item_id": "B", "score": 3.0}]
+    assert len(dropped) == 3
+    assert dropped["reason"][0].startswith("pairs.score at desk 'D1', item_id 'A': Failed to parse")
+    assert dropped["reason"][1:].tolist() == ["pairs at desk 'D1', item_id 'A': 2 rows share its key (desk, item_id)"] * 2
+
+
+def test_unique_keys_and_empty_keyed_tables_pass() -> None:
+    assert conform(pa.table({"item_id": ["A", "B"], "score": [1.0, 2.0]}), Item, name="items", key=("item_id",))[0].num_rows == 2
+    assert conform(pa.table({"item_id": pa.array([], pa.string()), "score": pa.array([], pa.float64())}), Item, name="items", key=("item_id",))[0].num_rows == 0
+
+
 def test_a_null_in_the_key_fails_its_row_even_where_the_field_may_be_null() -> None:
     class Keyed(Row):
         item_id: str | None
@@ -452,9 +487,22 @@ def test_missing_and_extra_columns_are_named_whatever_on_invalid_says() -> None:
 
 
 def test_extra_columns_are_dropped_when_ignored() -> None:
-    table, _ = conform(pd.DataFrame({"score": [1.0], "colour": ["red"], "item_id": ["A"]}), Item, name="items", extra="ignore")
+    mixed = pd.Series([1, "x"], dtype=object)
+    table, _ = conform(pd.DataFrame({"score": [1.0, 2.0], "colour": mixed, "item_id": ["A", "B"]}), Item, name="items", extra="ignore")
 
     assert table.column_names == ["item_id", "score"]
+
+
+def test_ignoring_extra_columns_still_fails_when_declared_columns_are_missing() -> None:
+    with pytest.raises(SchemaError, match="item_id: missing"):
+        conform(pd.DataFrame({"other": [1, 2]}), Item, name="items", extra="ignore")
+
+
+def test_repeated_column_names_fail_with_schema_error() -> None:
+    repeated = pd.DataFrame([["A", "B", 1.0]], columns=["item_id", "item_id", "score"])
+
+    with pytest.raises(SchemaError, match="columns repeated: item_id"):
+        conform(repeated, Item, name="items")
 
 
 def test_missing_default_fills_a_field_a_saved_table_predates() -> None:

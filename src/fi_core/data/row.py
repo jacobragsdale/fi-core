@@ -284,13 +284,15 @@ def conform(  # noqa: PLR0912 -- the pipeline's steps, in order
     string over its `MaxLength`, a rule, a null in `key`, or a key another row shares. Under `fail`, any failing row
     raises `InvalidData`, listing the first rows and carrying all of them; under `drop`, they are left out. Messages
     name `name`, the column, and the row by its key."""
-    source, problems = _as_table(data)
-    if not source.num_columns and not source.num_rows:  # an empty JSON response carries no column names
-        return empty_table(row), _failed(source, [], {})
     declared = columns(row)
-    if extra == "forbid" and (unknown := [column for column in source.column_names if column not in {c.name for c in declared}]):
+    empty_input = (not data.num_columns and not data.num_rows) if isinstance(data, pa.Table) else (not len(data.columns) and not len(data))
+    if empty_input:  # an empty JSON response carries no column names
+        return empty_table(row), _failed(pa.table({}), [], {})
+    rows = data.num_rows if isinstance(data, pa.Table) else len(data)
+    declared_names = frozenset(column.name for column in declared)
+    source, problems = _as_table(data, keep=declared_names if extra == "ignore" else None)
+    if extra == "forbid" and (unknown := [column for column in source.column_names if column not in declared_names]):
         problems.append(f"columns {row.__name__} does not declare: {', '.join(unknown)}")
-    rows = source.num_rows
     failures: dict[int, list[str]] = {}
     failed_cells: set[tuple[int, str]] = set()
     converted: dict[str, pa.Array] = {}
@@ -362,15 +364,17 @@ def _split(found: list[str]) -> list[tuple[str, str]]:
     return [cast("tuple[str, str]", tuple(item.split(_SEP, 1))) for item in found]
 
 
-def _as_table(data: pa.Table | pd.DataFrame) -> tuple[pa.Table, list[str]]:
-    """Everything becomes Arrow first: a frame column by column, so one that will not names itself."""
+def _as_table(data: pa.Table | pd.DataFrame, *, keep: frozenset[str] | None = None) -> tuple[pa.Table, list[str]]:
+    """Everything becomes Arrow first: a frame column by column, so one that will not names itself. When `keep` is
+    given (extra columns ignored), undeclared columns are skipped without converting them."""
     if isinstance(data, pa.Table):
         return data, []
-    names = [str(column) for column in data.columns]
+    selected = [(column, str(column)) for column in data.columns if keep is None or str(column) in keep]
+    names = [label for _, label in selected]
     if repeated := sorted({column for column in names if names.count(column) > 1}):
         return pa.table({}), [f"columns repeated: {', '.join(repeated)}"]
     arrays, problems = {}, []
-    for column, label in zip(data.columns, names, strict=True):
+    for column, label in selected:
         try:
             arrays[label] = pa.array(data[column], from_pandas=True)
         except (pa.ArrowInvalid, pa.ArrowTypeError) as error:
@@ -378,8 +382,23 @@ def _as_table(data: pa.Table | pd.DataFrame) -> tuple[pa.Table, list[str]]:
     return pa.table(arrays), problems
 
 
+def _literal_dictionary(values: pa.Array, column: Column) -> pa.Array | None:
+    """When a dictionary column already carries a `Literal`'s exact categories in order, keep its indices without
+    decoding strings and re-indexing."""
+    if not isinstance(values, pa.DictionaryArray) or not _is_text(values.type.value_type):
+        return None
+    expected = pa.array(column.categories, pa.string())
+    if not _cast(values.dictionary, pa.string()).equals(expected):
+        return None
+    if values.type == column.arrow_type:
+        return values
+    return pa.DictionaryArray.from_arrays(_cast(values.indices, pa.int32()), expected, ordered=True)
+
+
 def _converted(values: pa.Array, column: Column, naive: Naive, fail: Callable[[int, str], None]) -> pa.Array:
     """One column as its type. A value that will not convert fails its row; the rest convert."""
+    if column.kind == "literal" and (ready := _literal_dictionary(values, column)) is not None:
+        return ready
     if pa.types.is_dictionary(values.type):
         values = values.dictionary_decode()
 
@@ -482,7 +501,7 @@ def _convert(values: pa.Array, column: Column, naive: Naive) -> pa.Array:  # noq
             return pa.DictionaryArray.from_arrays(_cast(index, pa.int32()), pa.array(column.categories, pa.string()), ordered=True)
         case _:
             pass
-    msg = f"a {kind} column cannot become {column.kind}" + (" ({list(column.categories)})" if column.kind == "literal" else "")
+    msg = f"a {kind} column cannot become {column.kind}" + (f" ({list(column.categories)})" if column.kind == "literal" else "")
     raise _Refused(msg)
 
 
@@ -587,13 +606,24 @@ def _apply_rules(row: type[Row], column: Column, values: pa.Array, fail: Callabl
 
 def _check_key(converted: dict[str, pa.Array], key: Sequence[str], failures: dict[int, list[str]]) -> None:
     """Rows that pass all else and share their key with another such row: every one of them fails."""
-    passing = np.ones(len(converted[key[0]]), dtype=bool)
-    passing[list(failures)] = False
-    keys = frame(pa.table({column: converted[column] for column in key}))[passing]
+    rows = len(converted[key[0]])
+    if not rows:
+        return
+    if len(key) == 1 and not failures and len(_arrow.unique(converted[key[0]])) == rows:
+        return
+    passing = np.ones(rows, dtype=bool)
+    if failures:
+        passing[list(failures)] = False
+    keys = frame(pa.table({column: converted[column] for column in key}))
+    if failures:
+        keys = keys[passing]
     sizes = keys.assign(_rows=1).groupby(list(key), dropna=False, observed=True, sort=False)["_rows"].transform("size").to_numpy()
-    for i, size in zip(np.flatnonzero(passing), sizes, strict=True):
-        if size > 1:
-            failures.setdefault(int(i), []).append(f"{_SEP}{size} rows share its key ({', '.join(key)})")
+    if not len(dups := np.flatnonzero(sizes > 1)):
+        return
+    positions = np.flatnonzero(passing) if failures else None
+    for pos in dups:
+        i = int(positions[pos]) if positions is not None else int(pos)
+        failures.setdefault(i, []).append(f"{_SEP}{int(sizes[pos])} rows share its key ({', '.join(key)})")
 
 
 def _describer(source: pa.Table, key: Sequence[str]) -> Callable[[int], str]:

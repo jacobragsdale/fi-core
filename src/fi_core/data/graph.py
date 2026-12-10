@@ -13,6 +13,7 @@ pure function, `compute(fn, *inputs)`, whose value is what `fn` returns from its
 date where `AS_OF` is an input. Fills name datasets by their `name`, so a dataset replaced with `.given(...)` or
 `.file(...)` still resolves. Pure: model code builds the graph, and the loader walks it."""
 
+import functools
 import typing
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -133,7 +134,8 @@ def distinct(columns: Sequence[Iterable[object]]) -> list[object]:
     """The distinct values across `columns`, nulls dropped, first seen first, as plain Python values."""
     seen: dict[object, None] = {}
     for values in columns:
-        for value in values:
+        items: Iterable[object] = values.dropna().drop_duplicates().tolist() if isinstance(values, pd.Series | pd.Index) else values
+        for value in items:
             if value is None or (isinstance(value, float) and value != value) or value is pd.NaT or value is pd.NA:  # noqa: PLR0124 -- NaN is the value unequal to itself
                 continue
             seen.setdefault(_plain(value), None)
@@ -191,10 +193,15 @@ def fits(need: object, fill: Fill) -> bool:
     return all(field_type(column.annotation) is element or (element is float and field_type(column.annotation) is int) for column in columns)
 
 
+@functools.cache
+def _need_adapter(need: object) -> TypeAdapter[object]:
+    return TypeAdapter(cast("type[object]", need))
+
+
 def checked(name: str, need: object, value: object, *, dataset: str) -> object:
     """A fill's value, validated as the need's type, as a value a query binds: a list as a tuple."""
     try:
-        validated = TypeAdapter(cast("type[object]", need)).validate_python(value)
+        validated = _need_adapter(need).validate_python(value)
     except ValidationError as error:
         msg = f"dataset {dataset}: need {name} is {need!r}, and what fills it gave {value!r:.200}: {error.errors()[0]['msg']}"
         raise TypeError(msg) from None

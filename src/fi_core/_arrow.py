@@ -133,3 +133,7 @@ def max_of(values: Values) -> object:
 
 def min_of(values: Values) -> object:
     return _scalar("min", values)
+
+
+def unique(values: Values) -> pa.Array:
+    return cast("pa.Array", _call("unique", values))

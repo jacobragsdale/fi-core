@@ -20,6 +20,7 @@ from pydantic import Field
 
 from fi_core.data import AS_OF, Dataset, Http, Provider, Row, ShadowReport, ShadowRoute, TooManyRowsError, Transient, compute
 from fi_core.data.dataset import FetchContext, Part
+from fi_core.data.graph import distinct
 from fi_core.data.layers import FolderLayer, Patched, Patches, SnapshotLayer, first_date
 from fi_core.data.loader import DatasetRead, Loaded, Loader, Policy, Reads, load_all
 from fi_core.data.source import Bind, Columns, Source
@@ -278,6 +279,16 @@ def test_a_failing_fill_names_its_need() -> None:
 def test_a_fill_of_the_wrong_type_is_refused_when_it_returns() -> None:
     with pytest.raises(TypeError, match="need item_ids is list"):
         run(Loader({"db": database()}), PRICES_SET, PRICED.given(item_ids=compute(lambda frame: frame["price"].tolist(), PRICES_SET)))
+
+
+def test_distinct_preserves_first_seen_order_and_drops_nulls_for_series_and_indexes() -> None:
+    series = pd.Series(["B", None, "A", "B", pd.NA, "C"], dtype="str")
+    index = pd.Index(["C", None, "D", "A"])
+    nullable_ints = pd.Series(pd.array([2, None, 1, 2], dtype="Int64"))
+
+    assert distinct([series, index]) == ["B", "A", "C", "D"]
+    assert distinct([nullable_ints]) == [2, 1]
+    assert all(type(value) is int for value in distinct([nullable_ints]))
 
 
 # Declaring datasets
