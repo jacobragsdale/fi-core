@@ -12,6 +12,7 @@ least the source's `retry_after_s`) and tries again as its source's `Policy` say
 `Cache`, given to a loader, may answer a `cacheable` dataset by its `Dataset.cache_key`, after its layers and before
 its source; it keeps only loads that passed validation and `check`."""
 
+import hashlib
 import logging
 import sys
 import threading
@@ -222,22 +223,29 @@ class Loader:
     """Per-dataset provider choices, or shadow routes."""
     on_shadow: Callable[[ShadowReport], None] | None = None
     cache: Cache | None = None
+    environment: str | None = None
+    """Optional environment name, included in `Dataset.cache_key` so environments never collide."""
+
+    def resolve_with_reason(self, dataset: Dataset, provider: str | None = None) -> tuple[str | None, Provider, str]:
+        """The provider that answers `dataset`, plus which rule chose it."""
+        if provider is not None:
+            return provider, dataset.provider(provider), "explicit override"
+        if (route := self.providers.get(dataset.name)) is not None:
+            if isinstance(route, ShadowRoute):
+                dataset.provider(route.shadow)  # a missing shadow fails now, not at the first load
+                return route.primary, dataset.provider(route.primary), f"environment shadow route ({route.primary} vs {route.shadow})"
+            return route, dataset.provider(route), "environment per-dataset override"
+        if self.default_provider is not None and self.default_provider in dataset.providers:
+            return self.default_provider, dataset.providers[self.default_provider], "environment default provider"
+        if dataset.providers:
+            return dataset.default_provider, dataset.provider(), "dataset default provider"
+        return None, dataset.provider(), "single-source dataset"
 
     def resolve(self, dataset: Dataset, provider: str | None = None) -> tuple[str | None, Provider]:
         """The provider that answers `dataset`: `provider`, else its route here, else the environment's default where
         the dataset has it, else its own default."""
-        if provider is not None:
-            return provider, dataset.provider(provider)
-        if (route := self.providers.get(dataset.name)) is not None:
-            if isinstance(route, ShadowRoute):
-                dataset.provider(route.shadow)  # a missing shadow fails now, not at the first load
-                return route.primary, dataset.provider(route.primary)
-            return route, dataset.provider(route)
-        if self.default_provider is not None and self.default_provider in dataset.providers:
-            return self.default_provider, dataset.providers[self.default_provider]
-        if dataset.providers:
-            return dataset.default_provider, dataset.provider()
-        return None, dataset.provider()
+        name, spec, _ = self.resolve_with_reason(dataset, provider)
+        return name, spec
 
     def shadow_route(self, dataset: Dataset) -> ShadowRoute | None:
         route = self.providers.get(dataset.name)
@@ -248,8 +256,10 @@ class Loader:
         provider (reconciling a shadow where one is routed). Lists may be given where tuples are meant."""
         if (layer := next((entry for entry in self.layers if entry.answers(dataset)), None)) is not None:
             plain = _plain_binds(dataset, binds)
-            rows, _ = layer.read(dataset, lambda filed: filed.finish([self.fetch(filed, plain)], _as_of(plain)))
-            return _cut(rows, dataset.per, plain.get(PORTFOLIOS)) if dataset.per is not None else rows
+            raw_portfolios = plain.get(PORTFOLIOS)
+            portfolio_ids = [str(item) for item in raw_portfolios] if isinstance(raw_portfolios, tuple) else None
+            rows, _ = layer.read(dataset, lambda filed: filed.finish([self.fetch(filed, plain)], _as_of(plain)), portfolios=portfolio_ids)
+            return _cut(rows, dataset.per, raw_portfolios) if dataset.per is not None else rows
         plain = _plain_binds(dataset, binds)
         rows, _ = self.cached(dataset, plain, lambda: self._load_resolved(dataset, plain, provider=None, record=True), fresh=fresh)
         if (route := self.shadow_route(dataset)) is not None:
@@ -266,8 +276,8 @@ class Loader:
         returns, after validation and `check` passed."""
         if self.cache is None or not self.caches(dataset, fresh=fresh):
             return load()
-        provider, _ = self.resolve(dataset)
-        key = dataset.cache_key(provider, binds)
+        provider, spec = self.resolve(dataset)
+        key = dataset.cache_key(provider, binds, environment=self.environment, query_hash=_query_hash(spec))
         if (rows := self.cache.get(key, dataset)) is not None:
             log.info("answered from cache", extra={"dataset": dataset.name, "cache": self.cache.name, "provider": provider, "rows": len(rows)})
             if self.reads is not None:
@@ -641,7 +651,7 @@ class _Landing:
         frames = {name: future.result()[0] for name, future in needed.items()}
         start = time.perf_counter()
         if dataset.name in self.layered:
-            rows, dropped = self.layered[dataset.name].read(dataset, lambda filed: filed.finish([self.loader.fetch(filed, self.scope)], _as_of(self.scope)))
+            rows, dropped = self.layered[dataset.name].read(dataset, lambda filed: filed.finish([self.loader.fetch(filed, self.scope)], _as_of(self.scope)), portfolios=self.portfolios or None)
             return self._landed(dataset, (_cut(rows, dataset.per, self.portfolios or None), dropped), start)
         binds: dict[str, Bind] = dict(self.scope)
         for need, fill in dataset.fills.items():
@@ -681,6 +691,21 @@ class _Landing:
             if shadow is not None:
                 self.shadow[dataset.name] = shadow
         return rows, dropped
+
+
+def _query_hash(spec: Provider) -> str | None:
+    """Stable hash of a provider's query text so edited SQL files invalidate caches."""
+    query = spec.query
+    if isinstance(query, Path):
+        text = query.read_text(encoding="utf-8") if query.is_file() else str(query)
+    elif isinstance(query, str):
+        path = Path(query)
+        text = path.read_text(encoding="utf-8") if query.endswith(".sql") and path.is_file() else query
+    elif isinstance(query, Http):
+        text = to_json({"path": query.path, "method": query.method, "params": dict(query.params), "body": query.body, "records_path": query.records_path})
+    else:
+        text = f"{getattr(query, '__module__', '')}.{getattr(query, '__qualname__', type(query).__name__)}"
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
 def _done(part: Part) -> Future[Part]:

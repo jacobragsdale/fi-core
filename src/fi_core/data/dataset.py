@@ -21,11 +21,12 @@ instance attribute its frame. Its `name`, left empty, is the attribute it is dec
 import hashlib
 import inspect
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Literal, Protocol, Self, cast, overload, runtime_checkable
+from typing import Any, Literal, Protocol, Self, cast, overload, override, runtime_checkable
 
 import pandas as pd
 import pyarrow as pa
@@ -313,14 +314,54 @@ class Dataset:
     def arrow_schema(self) -> pa.Schema:
         return arrow_schema(self.row)
 
-    def cache_key(self, provider: str | None, binds: Mapping[str, object]) -> str:
-        """A SHA-256 hex digest naming one load: the dataset's name, the provider that answers it, its row schema (Arrow
-        fields and the fields' rules) and its binds, sorted. A change to any of them is another key. A list and a tuple
-        of the same values are the same bind; a date and its text are not."""
+    @override
+    def __repr__(self) -> str:
+        name = self.name or self.row.__name__
+        parts = [f"Dataset({name!r}", f"row={self.row.__name__}"]
+        if self.key:
+            parts.append(f"key={self.key!r}")
+        if self.per is not None:
+            parts.append(f"per={self.per!r}")
+        if self.providers:
+            parts.append(f"providers={sorted(self.providers)!r}")
+        elif self.source is not None:
+            parts.append(f"source={self.source!r}")
+        if self.needs:
+            parts.append(f"needs={sorted(self.needs)!r}")
+        return ", ".join(parts) + ")"
+
+    def _repr_markdown_(self) -> str:
+        info = describe(self)
+        lines = [f"### Dataset `{info['name']}` (`{info['row']}`)"]
+        meta_parts: list[str] = []
+        if info["key"]:
+            meta_parts.append(f"key={info['key']}")
+        if info["per"] is not None:
+            meta_parts.append(f"per=`{info['per']}`")
+        meta_parts.append(f"empty=`{info['empty']}`")
+        if info["needs"]:
+            meta_parts.append(f"needs={list(cast('Mapping[str, object]', info['needs']))}")
+        lines.append(" · ".join(meta_parts))
+        lines.append("")
+        lines.append("| column | type | nullable | format | agg | description |")
+        lines.append("|---|---|---|---|---|---|")
+        for col in cast("list[dict[str, object]]", info["columns"]):
+            fmt = col.get("format")
+            agg = col.get("agg")
+            fmt_str = json.dumps(fmt, sort_keys=True) if fmt is not None else ""
+            agg_str = json.dumps(agg, sort_keys=True) if agg is not None else ""
+            desc = str(col.get("description") or "")
+            lines.append(f"| `{col['name']}` | `{col['type']}` | {col['nullable']} | `{fmt_str}` | `{agg_str}` | {desc} |")
+        return "\n".join(lines)
+
+    def cache_key(self, provider: str | None, binds: Mapping[str, object], *, environment: str | None = None, query_hash: str | None = None) -> str:
+        """A SHA-256 hex digest naming one load: environment, dataset name, provider, query hash, structural row schema
+        and validation rules (excluding titles, descriptions and display markers), and sorted binds."""
         fields = [[item.name, str(item.type), item.nullable] for item in self.arrow_schema()]
-        schema = {"arrow": fields, "rules": self.row.model_json_schema(mode="validation")}
+        rules = _strip_prose(self.row.model_json_schema(mode="validation"))
+        schema = {"arrow": fields, "rules": rules}
         canonical = {name: _canonical(value, dataset=self.name, bind=name) for name, value in sorted(binds.items())}
-        text = json.dumps([self.name, provider, schema, canonical], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        text = json.dumps([environment, self.name, provider, query_hash, schema, canonical], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(text.encode()).hexdigest()
 
     def validate(self, data: pa.Table | pd.DataFrame) -> Part:
@@ -403,3 +444,66 @@ def _as_text(rows: pd.DataFrame, reason: str) -> pd.DataFrame:
     """Typed rows as dropped rows are kept: each value as text, null as null, with their `reason`."""
     text = {str(column): pd.Series([None if pd.isna(value) else str(value) for value in rows[column].tolist()], dtype="str") for column in rows.columns}
     return pd.DataFrame({**text, "reason": pd.Series([reason] * len(rows), dtype="str")})
+
+
+_PROSE_KEYS: frozenset[str] = frozenset({"title", "description", "x-basis-format"})
+
+
+def _strip_prose(node: object) -> object:
+    if isinstance(node, dict):
+        return {key: _strip_prose(value) for key, value in node.items() if key not in _PROSE_KEYS}
+    if isinstance(node, list):
+        return [_strip_prose(item) for item in node]
+    return node
+
+
+_SQL_COMMENTS = re.compile(r"--[^\n]*|/\*.*?\*/|'(?:[^']|'')*'", re.DOTALL)
+_SQL_BINDS = re.compile(r"%\((\w+)\)s|(?<![:\w]):([A-Za-z_]\w*)")
+
+
+def sql_binds(sql: str) -> set[str]:
+    """The bind names a SQL string references, as `%(name)s` (SQL Server) or `:name` (Oracle), outside comments and strings."""
+    return {name for found in _SQL_BINDS.finditer(_SQL_COMMENTS.sub(" ", sql)) for name in found.groups() if name}
+
+
+def _query_label(query: Query) -> str:
+    match query:
+        case Path():
+            return query.name
+        case str():
+            return Path(query).name if query.endswith(".sql") else "<inline>"
+        case Http():
+            return f"{query.method} {query.path}"
+        case _:
+            name: object = getattr(query, "__name__", type(query).__name__)
+            return name if isinstance(name, str) else type(query).__name__
+
+
+def describe(dataset: Dataset) -> dict[str, object]:
+    """Structured description of `dataset`: its metadata, providers, needs, and typed columns with display markers."""
+    cols: list[dict[str, object]] = []
+    for col in columns(dataset.row):
+        info = dataset.row.model_fields[col.name]
+        entry: dict[str, object] = {"name": col.name, "type": str(col.arrow_type), "nullable": col.nullable, "required": col.required}
+        if info.title is not None:
+            entry["title"] = info.title
+        if info.description is not None:
+            entry["description"] = info.description
+        if col.format is not None:
+            entry["format"] = col.format.to_wire()
+        if col.agg is not None:
+            entry["agg"] = col.agg.to_wire()
+        cols.append(entry)
+    providers = {(name if name is not None else "default"): {"source": spec.source, "query": _query_label(spec.query)} for name, spec in dataset.all_providers().items()}
+    return {
+        "name": dataset.name or dataset.row.__name__,
+        "row": dataset.row.__name__,
+        "key": list(dataset.key),
+        "per": dataset.per,
+        "empty": dataset.empty_rule,
+        "needs": {name: str(annotation) for name, annotation in dataset.needs.items()},
+        "fills": {name: repr(fill) for name, fill in dataset.fills.items()},
+        "default_provider": dataset.default_provider,
+        "providers": providers,
+        "columns": cols,
+    }

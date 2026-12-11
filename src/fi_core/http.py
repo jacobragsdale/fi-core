@@ -31,6 +31,7 @@ sent twice."""
 
 import json
 import logging
+import ssl
 import string
 import time
 from collections.abc import Callable, Generator, Mapping, Sequence
@@ -45,6 +46,7 @@ from typing import Literal, cast
 import httpx
 import pandas as pd
 import pyarrow as pa
+import truststore
 from pydantic import ConfigDict, Field, HttpUrl
 
 from fi_core.data._records import records_table
@@ -69,24 +71,42 @@ class HttpConfig(SourceConfig):
     """The API's base URL; a dataset's query is a path under it."""
     headers: dict[str, str] = Field(default_factory=dict)
     """Sent with every call, such as an API key: `{ "X-Api-Key" = "${CONTOSO_API_KEY}" }`."""
+    scope: str | None = None
+    """Optional Entra OAuth2 scope (such as `api://contoso-data/.default`) for bearer-token SSO APIs."""
 
 
-def build_client(base_url: str, *, headers: Mapping[str, str] | None = None, timeout_s: float = 120.0, transport: httpx.BaseTransport | None = None) -> httpx.Client:
-    """A client under `base_url` with a deadline on every call, which logs each call and raises on any 4xx or 5xx reply.
-    `transport` replaces the one that retries failed connections, as `httpx.MockTransport` in a test. Close it."""
+def tls_context() -> truststore.SSLContext:
+    """An SSL context backed by the operating system's trust store (Windows, macOS, Linux), never patching ssl globally."""
+    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+
+def build_client(
+    base_url: str, *, headers: Mapping[str, str] | None = None, timeout_s: float = 120.0, transport: httpx.BaseTransport | None = None, token_provider: Callable[[], str] | None = None
+) -> httpx.Client:
+    """A client under `base_url` with a deadline on every call, OS trust store TLS, optional per-request bearer token
+    hook, logging and status checks. `transport` replaces the default transport (such as `httpx.MockTransport` in tests)."""
+    request_hooks: list[Callable[[httpx.Request], None]] = [_start]
+    if token_provider is not None:
+
+        def _attach_token(request: httpx.Request) -> None:
+            request.headers["Authorization"] = f"Bearer {token_provider()}"
+
+        request_hooks.append(_attach_token)
     return httpx.Client(
         base_url=base_url,
         headers=dict(headers or {}),
         timeout=timeout_s,
-        transport=transport if transport is not None else httpx.HTTPTransport(retries=3),
-        event_hooks={"request": [_start], "response": [_check]},
+        transport=transport if transport is not None else httpx.HTTPTransport(retries=3, verify=tls_context()),
+        event_hooks={"request": request_hooks, "response": [_check]},
     )
 
 
 @contextmanager
-def open_client(base_url: str, *, headers: Mapping[str, str] | None = None, timeout_s: float = 120.0, transport: httpx.BaseTransport | None = None) -> Generator[httpx.Client]:
+def open_client(
+    base_url: str, *, headers: Mapping[str, str] | None = None, timeout_s: float = 120.0, transport: httpx.BaseTransport | None = None, token_provider: Callable[[], str] | None = None
+) -> Generator[httpx.Client]:
     """`build_client`, closed when the block ends."""
-    with build_client(base_url, headers=headers, timeout_s=timeout_s, transport=transport) as client:
+    with build_client(base_url, headers=headers, timeout_s=timeout_s, transport=transport, token_provider=token_provider) as client:
         yield client
 
 

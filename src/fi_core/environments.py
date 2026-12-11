@@ -30,6 +30,7 @@ manager that yields its source. Destinations: `mssql` (and its legacy spelling `
 `noop`, `parquet-table` (a dev stand-in for a SQL table, refused in `prod`), or an adapter."""
 
 import importlib
+import importlib.metadata
 import os
 import threading
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
@@ -39,15 +40,17 @@ from pathlib import Path
 from typing import Literal, cast, override
 
 import httpx
-from fi_job_contract.environments import FI_ENVIRONMENT_ENV, read_environment_section, resolve_environments_location, resolve_snapshot_root, substitute_env_vars
+from fi_job_contract.env_secrets import extract_env_vars
+from fi_job_contract.environments import FI_ENVIRONMENT_ENV, environment_base_dir, read_environment_section, resolve_environments_location, resolve_snapshot_root, substitute_env_vars
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError
 
+from fi_core.auth import entra_token_provider, resolve_environ
 from fi_core.data.layers import FolderLayer, Layer
 from fi_core.data.loader import Cache, Loader, Policy
 from fi_core.data.shadow import ShadowReport, ShadowRoute
 from fi_core.data.source import Source, SourceConfig
 from fi_core.files import CredentialKind, FileConfig, FileSource, ParquetDestination
-from fi_core.http import HttpConfig, HttpSource, open_client
+from fi_core.http import HttpConfig, HttpSource, open_client, tls_context
 from fi_core.storage import Root
 
 FILE = "file"
@@ -59,6 +62,15 @@ PROD = "prod"
 _MSSQL = frozenset({"mssql", "mssql-table"})
 _LEGACY_TABLE_KEYS = frozenset({"table", "mode"})
 """What a legacy `mssql-table` destination says of its one table, not of the database."""
+
+
+@dataclass(frozen=True)
+class KeyVaultConfig:
+    """Azure Key Vault settings declared on an environment section."""
+
+    url: str
+    secrets: Mapping[str, str] = field(default_factory=dict)
+    """Optional `{ENV_VAR: keyvault-secret-name}` overrides; unlisted vars map to `var.lower().replace('_', '-')`."""
 
 
 @dataclass(frozen=True)
@@ -83,6 +95,8 @@ class Environment:
     providers: Mapping[str, str | ShadowRoute] = field(default_factory=dict)
     """Per dataset, by name: a provider, or a `ShadowRoute` comparing two."""
     alerting: Mapping[str, object] | None = None
+    keyvault: KeyVaultConfig | None = None
+    """Optional Key Vault for desktop opt-in secret lookup."""
 
     def where(self, section: str, name: str | None = None) -> str:
         return f"{self.file} [environments.{self.name}.{section}{f'.{name}' if name is not None else ''}]"
@@ -126,7 +140,8 @@ def read(location: str | Path, environment: str, *, relative_to: Path | None = N
             msg = f"{where} [environments.{environment}.sources.{name}]: {error}"
             raise ValueError(msg) from None
         sources[name] = dict(definition)
-    base = (Path(where).parent if Path(where).is_file() else relative_to or Path.cwd()).absolute()
+    resolved_base = environment_base_dir(str(location), relative_to=relative_to)
+    base = (resolved_base if resolved_base is not None else relative_to or Path.cwd()).absolute()
     return Environment(
         name=raw.name,
         file=where,
@@ -138,7 +153,62 @@ def read(location: str | Path, environment: str, *, relative_to: Path | None = N
         provider=raw.provider,
         providers=_providers(raw.providers, where=f"{where} [environments.{environment}.providers"),
         alerting=dict(raw.alerting) or None,
+        keyvault=_keyvault_config(raw.keyvault),
     )
+
+
+def _keyvault_config(raw: str | Mapping[str, object] | None) -> KeyVaultConfig | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        return KeyVaultConfig(url=raw)
+    url = str(raw["url"])
+    raw_secrets = raw.get("secrets", {})
+    secrets = {str(k): str(v) for k, v in cast("Mapping[object, object]", raw_secrets).items()} if isinstance(raw_secrets, Mapping) else {}
+    return KeyVaultConfig(url=url, secrets=secrets)
+
+
+def discover_default_location() -> str | None:
+    """Return a bundled default environments location registered via the `fi_core.environments` entry-point group."""
+    eps = sorted(importlib.metadata.entry_points(group="fi_core.environments"), key=lambda ep: ep.name)
+    return eps[0].value if eps else None
+
+
+def merge(base: Environment, overlay: Environment) -> Environment:
+    """Layer `overlay` over `base`: each source or destination in `overlay` replaces `base`'s whole entry by name
+    (never key-by-key), so error messages and manifest variable lists stay unambiguous."""
+    return Environment(
+        name=overlay.name,
+        file=f"{base.file} + {overlay.file}",
+        base=overlay.base,
+        snapshot_root=overlay.snapshot_root if overlay.snapshot_root is not None else base.snapshot_root,
+        sources={**base.sources, **overlay.sources},
+        destinations={**base.destinations, **overlay.destinations},
+        data=(*overlay.data, *base.data),
+        provider=overlay.provider if overlay.provider is not None else base.provider,
+        providers={**base.providers, **overlay.providers},
+        alerting=overlay.alerting if overlay.alerting is not None else base.alerting,
+        keyvault=overlay.keyvault if overlay.keyvault is not None else base.keyvault,
+    )
+
+
+def split_required_vars(environment: Environment) -> tuple[list[str], list[str]]:
+    """Return `(read_only_vars, write_only_vars)`: variables needed by read-only sources versus variables needed only by
+    source `write` blocks or destinations. CI asserts a read-only quant Key Vault holds none of `write_only_vars`."""
+    read_vars: set[str] = set()
+    for definition in environment.sources.values():
+        read_only_def = {k: v for k, v in definition.items() if k != WRITE}
+        non_secrets, secrets = extract_env_vars(read_only_def)
+        read_vars.update(non_secrets, secrets)
+    write_vars: set[str] = set()
+    for definition in environment.sources.values():
+        if WRITE in definition:
+            non_secrets, secrets = extract_env_vars(definition[WRITE])
+            write_vars.update(non_secrets, secrets)
+    for definition in environment.destinations.values():
+        non_secrets, secrets = extract_env_vars(definition)
+        write_vars.update(non_secrets, secrets)
+    return sorted(read_vars), sorted(write_vars - read_vars)
 
 
 def _folder(folder: str, base: Path, *, where: str) -> Path:
@@ -309,7 +379,8 @@ def open_loader(
 ) -> Generator[Loader]:
     """A `Loader` over the environment's sources (`open_sources`), with their limits and policies, its data folders as
     layers after `layers`, and its provider choices; the sources close when the block ends."""
-    with open_sources(environment, environ=environ) as sources:
+    effective_environ = resolve_environ(environment.keyvault.url, secret_map=environment.keyvault.secrets, base=environ) if environment is not None and environment.keyvault is not None else environ
+    with open_sources(environment, environ=effective_environ) as sources:
         folders = [FolderLayer(Root.at(folder)) for folder in environment.data] if environment is not None else []
         yield Loader(
             sources,
@@ -321,6 +392,7 @@ def open_loader(
             deadline_s=deadline_s,
             cache=cache,
             on_shadow=on_shadow,
+            environment=environment.name if environment is not None else None,
         )
 
 
@@ -348,7 +420,8 @@ def open_source(definition: Mapping[str, object], *, where: str, environ: Mappin
 @contextmanager
 def _http_source(config: HttpConfig) -> Generator[Source]:
     """A client whose transport never retries: the loader's is the one retry loop, within the load's deadline."""
-    with open_client(str(config.url), headers=config.headers, timeout_s=config.timeout_s, transport=httpx.HTTPTransport()) as client:
+    token_provider = entra_token_provider(config.scope) if config.scope is not None else None
+    with open_client(str(config.url), headers=config.headers, timeout_s=config.timeout_s, transport=httpx.HTTPTransport(verify=tls_context()), token_provider=token_provider) as client:
         yield HttpSource(client, max_rows=config.max_rows, timeout_s=config.timeout_s)
 
 

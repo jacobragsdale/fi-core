@@ -6,7 +6,9 @@ resolution-markers = [
     "python_full_version < '3.15' and platform_python_implementation != 'PyPy' and sys_platform == 'win32'",
     "platform_python_implementation == 'PyPy' and sys_platform == 'win32'",
     "sys_platform == 'emscripten'",
-    "sys_platform != 'emscripten' and sys_platform != 'win32'",
+    "sys_platform == 'darwin'",
+    "sys_platform == 'linux'",
+    "sys_platform != 'darwin' and sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32'",
 ]
 
 [[package]]
@@ -58,6 +60,33 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/d9/39/c0fe0bf8ebcae3dfbd2490718a0a427b5c625f6b81dadad022c38a2f0cc7/azure_identity-1.27.1.tar.gz", hash = "sha256:27f2bab0b12b159128ea9d8c3b4afeb4b15254f042d8935f031f953b27454e23", size = 335193, upload-time = "2026-12-01T18:06:44.605Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/63/d9/30dc4648e8655a1c8bc8961f03e26bb486970a87feb48e8fff0e63630deb/azure_identity-1.27.1-py3-none-any.whl", hash = "sha256:a6b87817ee08c59e79bc082698b247ab26ee9db368322437acb623fb29b21b13", size = 204086, upload-time = "2026-12-01T18:06:46.773Z" },
+]
+
+[[package]]
+name = "azure-identity-broker"
+version = "1.3.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "azure-identity" },
+    { name = "msal", extra = ["broker"] },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/01/ca/a8eb8571f71f244a07debc77f335deadee6ecb17be5743479f878a68eaa4/azure_identity_broker-1.3.0.tar.gz", hash = "sha256:1f40ea42d31da86669fe4cd4f93e4cdf91b9b1cffca1fba39cf5ba0f7df1bd27", size = 15612, upload-time = "2025-08-07T22:27:48.032Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fa/f9/b3bd9b1c3d692404bedeec27aeb596d1984b1a99c6513e90e5f68cb95726/azure_identity_broker-1.3.0-py3-none-any.whl", hash = "sha256:1e17b9a48378ea32180ba428eb2eca8b29eda93310d7123beb246ae94306d8c0", size = 11362, upload-time = "2025-08-07T22:27:48.923Z" },
+]
+
+[[package]]
+name = "azure-keyvault-secrets"
+version = "4.12.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "azure-core" },
+    { name = "isodate" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/39/24/ef81175436814f088cb1b9c4252f580f1c29e8ae1ca7d01cce7f9f6c3b7a/azure_keyvault_secrets-4.12.0.tar.gz", hash = "sha256:435ea0abb5280baaad9553da7a19e73e1b581048783b852210352bfcb0316aff", size = 142105, upload-time = "2026-10-28T00:53:16.932Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2f/32/48509a0e574485003e7dc22aaebcb985555c69bdf730761427077cd6b854/azure_keyvault_secrets-4.12.0-py3-none-any.whl", hash = "sha256:ec5ff84ee0a045094e62d38e9b962769003e60fe7396d8dcf1ac4c78e7d010c6", size = 111784, upload-time = "2026-10-28T00:53:18.371Z" },
 ]
 
 [[package]]
@@ -420,6 +449,7 @@ dependencies = [
     { name = "pydantic" },
     { name = "pydantic-settings" },
     { name = "python-dotenv" },
+    { name = "truststore" },
     { name = "tzdata", marker = "sys_platform == 'win32'" },
 ]
 
@@ -429,6 +459,13 @@ all = [
     { name = "mssql-python" },
     { name = "openpyxl" },
     { name = "oracledb" },
+]
+desktop = [
+    { name = "azure-identity-broker" },
+    { name = "azure-keyvault-secrets" },
+]
+entra = [
+    { name = "azure-identity" },
 ]
 excel = [
     { name = "openpyxl" },
@@ -457,6 +494,9 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "azure-identity", marker = "extra == 'entra'", specifier = ">=1.25.0" },
+    { name = "azure-identity-broker", marker = "extra == 'desktop'", specifier = ">=1.3.0" },
+    { name = "azure-keyvault-secrets", marker = "extra == 'desktop'", specifier = ">=4.9.0" },
     { name = "fi-core", extras = ["mssql", "oracle", "excel", "testing"], marker = "extra == 'all'" },
     { name = "fi-job-contract", editable = "../fi-job-contract" },
     { name = "grimp", marker = "extra == 'testing'", specifier = ">=3.19" },
@@ -470,9 +510,10 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.14.4" },
     { name = "pydantic-settings", specifier = ">=2.16.2" },
     { name = "python-dotenv", specifier = ">=1.2.1" },
+    { name = "truststore", specifier = ">=0.10.0" },
     { name = "tzdata", marker = "sys_platform == 'win32'", specifier = ">=2025.2" },
 ]
-provides-extras = ["mssql", "oracle", "excel", "testing", "all"]
+provides-extras = ["mssql", "oracle", "excel", "testing", "entra", "desktop", "all"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -646,6 +687,15 @@ wheels = [
 ]
 
 [[package]]
+name = "isodate"
+version = "0.7.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/54/4d/e940025e2ce31a8ce1202635910747e5a87cc3a6a6bb2d00973375014749/isodate-0.7.2.tar.gz", hash = "sha256:4cd1aa0f43ca76f4a6c6c0292a85f40b35ec2e43e315b59f06e6d32171a953e6", size = 29705, upload-time = "2024-10-08T23:04:11.5Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/15/aa/0aca39a37d3c7eb941ba736ede56d689e7be91cab5d9ca846bde3999eba6/isodate-0.7.2-py3-none-any.whl", hash = "sha256:28009937d8031054830160fce6d409ed342816b543597cece116d966c6d99e15", size = 22320, upload-time = "2024-10-08T23:04:09.501Z" },
+]
+
+[[package]]
 name = "markdown-it-py"
 version = "4.3.0"
 source = { registry = "https://pypi.org/simple" }
@@ -678,6 +728,11 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/bb/85/747d28986a44b715cc51cf57aa021c8fd94e9614064261ceec77320e8b0b/msal-1.39.0.tar.gz", hash = "sha256:6ab7de335e6d7f5717e2c7e1dbf86e4dda2f6acf3c56773b78dc53ebc6395b5f", size = 205360, upload-time = "2026-09-17T16:07:45.1Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/a4/32/178457385925ce301c7b3232bd85665d4df57da39568b62dcfc74031873f/msal-1.39.0-py3-none-any.whl", hash = "sha256:2d2577886906cd7293850dffa2da29119966c213bfc6ec0cecf8bf7621e1ca77", size = 131629, upload-time = "2026-09-17T16:07:46.722Z" },
+]
+
+[package.optional-dependencies]
+broker = [
+    { name = "pymsalruntime", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
 
 [[package]]
@@ -1119,6 +1174,27 @@ crypto = [
 ]
 
 [[package]]
+name = "pymsalruntime"
+version = "0.20.8"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ae/79/b041036959fcf515d1f352377cb016c5cee17bfc65ebb2a768ff1c1d2b32/pymsalruntime-0.20.8-cp314-cp314-macosx_12_0_arm64.whl", hash = "sha256:9dbf97415ecc12dac739a8e88ebe2ed0ef82ba845664ddc2e5c627783caa3544", size = 2578984, upload-time = "2026-12-09T01:03:42.484Z" },
+    { url = "https://files.pythonhosted.org/packages/e1/81/fe4781f1cea2e7170b5899a92504b7b49ea8e0929f72d270f6bec4927c22/pymsalruntime-0.20.8-cp314-cp314-macosx_12_0_x86_64.whl", hash = "sha256:efc0177b6d4901057aa71dd745bf017418702da3c1bd57c0877de677f9e16e32", size = 2861422, upload-time = "2026-12-09T01:03:49.924Z" },
+    { url = "https://files.pythonhosted.org/packages/ae/d0/571250677d9932fc8e8389405b82ce3b57151a0b572d1fa55b54d90c5b21/pymsalruntime-0.20.8-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:0b3f24b6eb91b73e79b50e0d1fc1a59c8a973b81d235cb89d1ad7624bd3b9e2b", size = 16906424, upload-time = "2026-12-09T01:04:32.01Z" },
+    { url = "https://files.pythonhosted.org/packages/ca/ef/027b25dd05995ee4e9abfa0d3e1d1c922b3a44fdb8d97fe87f09fe5ae9ad/pymsalruntime-0.20.8-cp314-cp314-manylinux_2_35_x86_64.whl", hash = "sha256:01bbc31fb345aef79c9c41a4a3123734f0581d6a586a4149719adb2f96437c4d", size = 15910668, upload-time = "2026-12-09T01:04:00.773Z" },
+    { url = "https://files.pythonhosted.org/packages/20/cd/3ad1765dd7150277223e4310b59ed3607c6cdd5c05ef6a05dde06703726b/pymsalruntime-0.20.8-cp314-cp314-win32.whl", hash = "sha256:48e917ec6e54fd8bcb0e0d5d829272dafc988a8f482c96e6106ffb94bae84ed7", size = 1312066, upload-time = "2026-12-09T01:03:29.911Z" },
+    { url = "https://files.pythonhosted.org/packages/b9/9e/df6d6cb69a84d2f7806441268433b26cc1a2543f8d2e8a90b6b8fe67bcdf/pymsalruntime-0.20.8-cp314-cp314-win_amd64.whl", hash = "sha256:4de5fefe21453fc2f0fbd529437aa57829832fa6850e46a839a6aeab5449f9b9", size = 1516766, upload-time = "2026-12-09T01:03:24.336Z" },
+    { url = "https://files.pythonhosted.org/packages/e4/fa/bfbcea7292e3242f6e5704ae55d7ca23fcf9ae58ca1b3583ae7b608823c2/pymsalruntime-0.20.8-cp314-cp314-win_arm64.whl", hash = "sha256:bd3386f0f6edfcf908ad9c1ed180236c9e242f1341841b263a7c7caa544c5696", size = 1473646, upload-time = "2026-12-09T01:03:34.902Z" },
+    { url = "https://files.pythonhosted.org/packages/90/4e/4b64aeafecd698c35910079f5dcc2d92221baac561a601c79a74c756d18c/pymsalruntime-0.20.8-cp315-cp315-macosx_12_0_arm64.whl", hash = "sha256:bc5fbf6fde41dd73d13166f3226e087cc50ca6326c223e8c531c26027adcb152", size = 2578778, upload-time = "2026-12-09T01:03:43.806Z" },
+    { url = "https://files.pythonhosted.org/packages/d3/41/4c0d11009e4fa759deeeeb2fdb8eb5fdcbf12b136e4395bb0004165e8211/pymsalruntime-0.20.8-cp315-cp315-macosx_12_0_x86_64.whl", hash = "sha256:3fa3a0b4fe5380b3a2270775734c48a5e9312db3ae2b0efba7611c9773805931", size = 2861126, upload-time = "2026-12-09T01:03:51.119Z" },
+    { url = "https://files.pythonhosted.org/packages/46/cf/0d5db06ea7ee2762e1fdb46dcb43bc89462c31534f5a78494413c933ba14/pymsalruntime-0.20.8-cp315-cp315-manylinux_2_28_x86_64.whl", hash = "sha256:2a4fc0b193c19f4e7847d2f5269025ab6bca5232ddfe69651fd59c437dca8a54", size = 16906745, upload-time = "2026-12-09T01:04:33.948Z" },
+    { url = "https://files.pythonhosted.org/packages/bb/92/e72aaa043ae7a2c8ea9639af0810eba9156ab4afd166bc1e44b1383516c2/pymsalruntime-0.20.8-cp315-cp315-manylinux_2_35_x86_64.whl", hash = "sha256:cf06bcc05f626734b6cc67d3fa5c2ef40b1c20a2a058fc34743c2445127b1628", size = 15908554, upload-time = "2026-12-09T01:04:23.334Z" },
+    { url = "https://files.pythonhosted.org/packages/5b/cd/a52a2b06cde34c4e35c879cf796971ba2fb8c7b51213acf0d3f6bf772fbb/pymsalruntime-0.20.8-cp315-cp315-win32.whl", hash = "sha256:a96b35cae51ef2c49967382b85162eea9d4f870ae9fbce84078bb11f9132d10f", size = 1311972, upload-time = "2026-12-09T01:03:30.968Z" },
+    { url = "https://files.pythonhosted.org/packages/3e/03/983ffeb0c9e0218ab6c9d71f4a6532f0bc21341e5910fd0cc25f4cbea7b9/pymsalruntime-0.20.8-cp315-cp315-win_amd64.whl", hash = "sha256:482897ce926a4daff75bddda7ed3ce032486e3f8138cd83f5dabbdb8c551d6e5", size = 1516639, upload-time = "2026-12-09T01:03:25.426Z" },
+    { url = "https://files.pythonhosted.org/packages/2f/3c/37defd0589f3f5647729bd6876f7b5134a319f7aa7a5d387fea69080e995/pymsalruntime-0.20.8-cp315-cp315-win_arm64.whl", hash = "sha256:7b875b906c9c76cd14b08bfbdcfa0338f85fe539d9bb8adb21a95b050265dd22", size = 1473602, upload-time = "2026-12-09T01:03:36.184Z" },
+]
+
+[[package]]
 name = "pytest"
 version = "9.2.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1288,6 +1364,15 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/2e/09/28329441dfa2c463e2d377a69d4ebbe4d51665e9dbd49fb421f3bc80d775/ruff-0.17.6-py3-none-win32.whl", hash = "sha256:c2f4af6670b7a0501904e881bb3f1f24bd0d964dec1eedbd85f0eb73786e1128", size = 9966266, upload-time = "2026-11-19T15:56:21.581Z" },
     { url = "https://files.pythonhosted.org/packages/4b/9d/18ba9730addfc7554c70d6f171fb8dc2c08e774d9fb2b98e7946ef845c59/ruff-0.17.6-py3-none-win_amd64.whl", hash = "sha256:9cd2fd9923e9806b8b6b67a3469e2258e84bd4d21e45d5a1a690afdfb9c8e57d", size = 10365847, upload-time = "2026-11-19T15:56:23.582Z" },
     { url = "https://files.pythonhosted.org/packages/70/8a/59c33e2a64a4f9672f7f842a0dc522915cfbbaffd13d37d0cec57d1c5c5d/ruff-0.17.6-py3-none-win_arm64.whl", hash = "sha256:d8b14e1473dc86ab9069cf7a2ba5041dc012f59110201844ed04cfddf07055a0", size = 9926224, upload-time = "2026-11-19T15:56:25.269Z" },
+]
+
+[[package]]
+name = "truststore"
+version = "0.10.5"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ee/9f/c5201d42a484c061e528825fc8e2d565f5abd50a4ced6fb7d29c4ec99b2b/truststore-0.10.5.tar.gz", hash = "sha256:30d36967ccaded5cbb38d602c433f53600036c79d502f4533a49b60a03bbefcd", size = 28091, upload-time = "2026-10-12T22:27:31.808Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/51/e9/3a7820be2bb0fe53b6bc9c3be26d3d1158004e4c3ab953aa6840b955b1e9/truststore-0.10.5-py3-none-any.whl", hash = "sha256:9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c", size = 19017, upload-time = "2026-10-12T22:27:30.377Z" },
 ]
 
 [[package]]

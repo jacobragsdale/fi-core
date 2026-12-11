@@ -17,7 +17,7 @@ import os
 import socket
 import time
 import uuid
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -85,19 +85,21 @@ class Root:
         with _replacing(self) as temporary, self.fs.open_output_stream(temporary.path) as stream:
             stream.write(data)
 
-    def read_arrow_table(self) -> pa.Table:
+    def read_arrow_table(self, *, filters: Sequence[tuple[str, str, object]] | None = None) -> pa.Table:
         """A Parquet file as Arrow, as written: a frame comes from `fi_core.data.frame(table)`, a row's table from
-        `conform`."""
-        table: pa.Table = pq.read_table(self.path, filesystem=self.fs)
+        `conform`. Optional `filters` (PyArrow Parquet predicate tuples) push down row filtering and row-group pruning."""
+        table: pa.Table = pq.read_table(self.path, filesystem=self.fs, filters=list(filters)) if filters is not None else pq.read_table(self.path, filesystem=self.fs)
         return table
 
-    def write_arrow_table(self, table: pa.Table, *, compression: str = COMPRESSION, compression_level: int = COMPRESSION_LEVEL) -> None:
+    def write_arrow_table(self, table: pa.Table, *, compression: str = COMPRESSION, compression_level: int = COMPRESSION_LEVEL, row_group_size: int | None = None) -> None:
         """`table` as Parquet, atomically, without pandas' metadata: the schema is the contract, so a file reads back to
         the same table whoever wrote it. Zstandard at its lowest level is a few times smaller than snappy for a run's
         tables, at little more CPU."""
         metadata = {key: value for key, value in (table.schema.metadata or {}).items() if key != b"pandas"}
         with _replacing(self) as temporary:
-            pq.write_table(table.replace_schema_metadata(metadata or None), temporary.path, filesystem=self.fs, compression=compression, compression_level=compression_level)
+            pq.write_table(
+                table.replace_schema_metadata(metadata or None), temporary.path, filesystem=self.fs, compression=compression, compression_level=compression_level, row_group_size=row_group_size
+            )
 
     def delete_file(self) -> None:
         self.fs.delete_file(self.path)

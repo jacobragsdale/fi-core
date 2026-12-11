@@ -41,7 +41,7 @@ class Layer(Protocol):
 
     def answers(self, dataset: Dataset) -> bool: ...
 
-    def read(self, dataset: Dataset, fetch: Fetch) -> Part: ...
+    def read(self, dataset: Dataset, fetch: Fetch, *, portfolios: Sequence[str] | None = None) -> Part: ...
 
     def as_of_date(self) -> date | None:
         """The date its data is of, which a run takes unless it is given one; None where it does not say."""
@@ -71,7 +71,7 @@ class FolderLayer:
     def answers(self, dataset: Dataset) -> bool:
         return self.file(dataset) is not None
 
-    def read(self, dataset: Dataset, fetch: Fetch) -> Part:
+    def read(self, dataset: Dataset, fetch: Fetch, *, portfolios: Sequence[str] | None = None) -> Part:  # noqa: ARG002 -- folder files are validated whole before slicing
         file = self.file(dataset)
         if file is None:
             msg = f"{self.root.location} has no file for {dataset.name}"
@@ -94,10 +94,17 @@ class SnapshotLayer:
     def answers(self, dataset: Dataset) -> bool:
         return (self.root / "inputs" / f"{dataset.name}.parquet").exists()
 
-    def read(self, dataset: Dataset, fetch: Fetch) -> Part:  # noqa: ARG002 -- a snapshot is read as saved, not fetched
+    def read(self, dataset: Dataset, fetch: Fetch, *, portfolios: Sequence[str] | None = None) -> Part:  # noqa: ARG002 -- a snapshot is read as saved, not fetched
         file = self.root / "inputs" / f"{dataset.name}.parquet"
+        filters: list[tuple[str, str, object]] | None = None
+        if dataset.per is not None and portfolios is not None:
+            if not portfolios:
+                return dataset.saved(pa.Table.from_arrays([pa.array([], field.type) for field in arrow_schema(dataset.row)], schema=arrow_schema(dataset.row))), pd.DataFrame(
+                    {"reason": pd.Series([], dtype="str")}
+                )
+            filters = [(dataset.per, "in", list(portfolios))]
         try:
-            rows = dataset.saved(file.read_arrow_table())
+            rows = dataset.saved(file.read_arrow_table(filters=filters))
         except ValueError as error:
             error.add_note(f"while reading {file.location}")
             raise

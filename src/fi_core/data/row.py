@@ -34,6 +34,7 @@ is `of` alone, so a column may be named `columns` or `empty`; pydantic still res
 `validate`, `construct` and `from_orm`, which a source renames, as `rename={"schema": "schema_name"}`."""
 
 import functools
+import json
 import math
 import re
 from collections.abc import Callable, Sequence
@@ -51,7 +52,7 @@ from pydantic import BaseModel, ConfigDict, StringConstraints, TypeAdapter, Vali
 from pydantic.fields import FieldInfo
 
 from fi_core import _arrow
-from fi_core.data.schema import MaxLength, Precision, Zone
+from fi_core.data.schema import Agg, Format, MaxLength, Precision, Zone
 from fi_core.errors import InvalidData, SchemaError
 
 type Kind = Literal["str", "int", "float", "bool", "decimal", "date", "datetime", "literal"]
@@ -72,6 +73,8 @@ _MIN_INT64 = -(2**63)
 _MAX_INT64 = 2**63 - 1
 _OFFSET = r"([Zz]|[+-]\d{2}(:?\d{2})?)$"
 _MARKERS = (Precision, MaxLength, Zone)
+_DISPLAY_MARKERS = (Format, Agg)
+_NUMERIC_KINDS: frozenset[Kind] = frozenset({"int", "float", "decimal"})
 type _BoundOp = Literal["gt", "ge", "lt", "le"]
 _BOUND_OPS: dict[str, tuple[_BoundOp, str]] = {"Gt": ("gt", "gt"), "Ge": ("ge", "ge"), "Lt": ("lt", "lt"), "Le": ("le", "le")}
 
@@ -145,6 +148,10 @@ class Column:
     """Declarative constraints compiled to Arrow compute, checked alongside `MaxLength`."""
     rules: bool = False
     """The field carries pydantic rules that Arrow does not compile, checked via `TypeAdapter`."""
+    format: Format | None = None
+    """Optional `basis.format` display metadata for UIs and Arrow exports."""
+    agg: Agg | None = None
+    """Optional `basis.agg` default rollup measure."""
 
 
 @functools.cache
@@ -158,7 +165,30 @@ def columns(row: type[Row]) -> tuple[Column, ...]:
     if not found:
         msg = f"{row.__name__} declares no columns: annotate one field per column"
         raise RowError(msg)
+    _check_agg_weights(row, found)
     return found
+
+
+def _check_agg_weights(row: type[Row], found: tuple[Column, ...]) -> None:
+    by_name = {column.name: column for column in found}
+    for column in found:
+        if column.agg is None or column.agg.weight is None:
+            continue
+        where = f"{row.__name__}.{column.name}"
+        weight_name = column.agg.weight
+        if weight_name == column.name:
+            msg = f"{where}: weighted_mean weight cannot name the field itself ({weight_name!r})"
+            raise RowError(msg)
+        target = by_name.get(weight_name)
+        if target is None:
+            msg = f"{where}: weighted_mean weight {weight_name!r} is not a field of {row.__name__}"
+            raise RowError(msg)
+        if target.kind not in _NUMERIC_KINDS:
+            msg = f"{where}: weighted_mean weight {weight_name!r} must be numeric (int, float or Decimal), not {target.kind}"
+            raise RowError(msg)
+        if target.nullable:
+            msg = f"{where}: weighted_mean weight {weight_name!r} must not be nullable"
+            raise RowError(msg)
 
 
 def _unwrap(annotation: object, where: str) -> tuple[object, bool, list[object]]:
@@ -195,7 +225,7 @@ def _column(row: type[Row], name: str, info: FieldInfo) -> Column:
         if not all(isinstance(value, str) for value in values):
             msg = f"{where}: a Literal column's values are strings, not {values}"
             raise RowError(msg)
-        if markers := [item for item in metadata if isinstance(item, _MARKERS)]:
+        if markers := [item for item in metadata if isinstance(item, _MARKERS + _DISPLAY_MARKERS)]:
             msg = f"{where}: {markers[0]!r} does not apply to a Literal column"
             raise RowError(msg)
         return Column(name, "literal", nullable, pa.dictionary(pa.int32(), pa.string(), ordered=True), required, categories=cast("tuple[str, ...]", values), rules=bool(extra_rules))
@@ -224,16 +254,59 @@ def _column(row: type[Row], name: str, info: FieldInfo) -> Column:
     if arrow_type is None:
         msg = f"{where}: a Decimal column names its precision and scale, as Annotated[Decimal, Precision(18, 4)]"
         raise RowError(msg)
+    display_format, display_agg = _display_markers(metadata, kind=kind, arrow_type=arrow_type, extra_rules=extra_rules, where=where)
     compiled = _compile_checks(kind, arrow_type, extra_rules)
     checks, rules = ((), True) if compiled is None else (compiled, False)
-    return Column(name, kind, nullable, arrow_type, required, max_length=max_length, zone=zone, checks=checks, rules=rules)
+    return Column(name, kind, nullable, arrow_type, required, max_length=max_length, zone=zone, checks=checks, rules=rules, format=display_format, agg=display_agg)
+
+
+def _display_markers(metadata: Sequence[object], *, kind: Kind, arrow_type: pa.DataType, extra_rules: Sequence[object], where: str) -> tuple[Format | None, Agg | None]:
+    formats = [item for item in metadata if isinstance(item, Format)]
+    aggs = [item for item in metadata if isinstance(item, Agg)]
+    if len(formats) > 1:
+        msg = f"{where}: at most one Format marker is allowed per field"
+        raise RowError(msg)
+    if len(aggs) > 1:
+        msg = f"{where}: at most one Agg marker is allowed per field"
+        raise RowError(msg)
+    fmt = formats[0] if formats else None
+    agg = aggs[0] if aggs else None
+    if (fmt is not None or agg is not None) and kind not in _NUMERIC_KINDS:
+        marker = fmt if fmt is not None else agg
+        msg = f"{where}: {marker!r} applies only to numeric columns (int, float or Decimal), not {kind}"
+        raise RowError(msg)
+    if fmt is not None:
+        if fmt.kind in {"pct", "bps"} and kind == "int":
+            msg = f"{where}: Format(kind={fmt.kind!r}) does not apply to an int column; rates and spreads are fractions"
+            raise RowError(msg)
+        if kind == "decimal" and fmt.decimals is not None and fmt.decimals > cast("pa.Decimal128Type", arrow_type).scale:
+            scale = cast("pa.Decimal128Type", arrow_type).scale
+            msg = f"{where}: Format decimals={fmt.decimals} exceeds Decimal scale {scale}"
+            raise RowError(msg)
+        if fmt.kind in {"pct", "bps"} and not _has_lower_and_upper_bounds(extra_rules):
+            msg = f"{where}: Format(kind={fmt.kind!r}) requires both a lower and an upper bound (such as Field(ge=-0.5, le=0.5)) so unit mistakes fail on load"
+            raise RowError(msg)
+    return fmt, agg
+
+
+def _has_lower_and_upper_bounds(rules: Sequence[object]) -> bool:
+    has_lower = has_upper = False
+    for item in rules:
+        if type(item).__module__ != "annotated_types":
+            continue
+        name = type(item).__name__
+        if name in {"Gt", "Ge"}:
+            has_lower = True
+        elif name in {"Lt", "Le"}:
+            has_upper = True
+    return has_lower and has_upper
 
 
 def _rule_metadata(metadata: Sequence[object]) -> list[object]:
     """Every non-marker metadata item on a field, unpacking nested `FieldInfo` from `Annotated[..., Field(...)] | None`."""
     found: list[object] = []
     for item in metadata:
-        if isinstance(item, _MARKERS):
+        if isinstance(item, _MARKERS + _DISPLAY_MARKERS):
             continue
         if isinstance(item, FieldInfo):
             found.extend(_rule_metadata(item.metadata))
@@ -341,12 +414,30 @@ def _decimal_scalar(value: Decimal, column_type: pa.Decimal128Type) -> pa.Scalar
 
 @functools.cache
 def arrow_schema(row: type[Row]) -> pa.Schema:
-    """The row's canonical schema: exact types, nullability from `| None`, and each field's description as metadata."""
+    """The row's canonical schema: exact types, nullability from `| None`, and display/description metadata."""
     fields = []
     for column in columns(row):
-        description = row.model_fields[column.name].description
-        fields.append(pa.field(column.name, column.arrow_type, nullable=column.nullable, metadata={"description": description} if description is not None else None))
+        info = row.model_fields[column.name]
+        meta: dict[str, str] = {}
+        if info.description is not None:
+            meta["description"] = info.description
+        if info.title is not None:
+            meta["basis.title"] = info.title
+        if column.format is not None:
+            meta["basis.format"] = json.dumps(column.format.to_wire(), sort_keys=True, separators=(",", ":"))
+        if column.agg is not None:
+            meta["basis.agg"] = json.dumps(column.agg.to_wire(), sort_keys=True, separators=(",", ":"))
+        fields.append(pa.field(column.name, column.arrow_type, nullable=column.nullable, metadata=meta or None))
     return pa.schema(fields)
+
+
+def schema_with_key(schema: pa.Schema, key: Sequence[str]) -> pa.Schema:
+    """`schema` with `fi.key` stamped in schema-level metadata when `key` is non-empty."""
+    if not key:
+        return schema
+    existing = dict(schema.metadata or {})
+    existing[b"fi.key"] = json.dumps(list(key), separators=(",", ":")).encode("utf-8")
+    return schema.with_metadata(existing)
 
 
 def empty(row: type[Row]) -> pd.DataFrame:

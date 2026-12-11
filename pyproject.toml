@@ -15,14 +15,20 @@ dependencies = [
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.2",
     "python-dotenv>=1.2.1",
+    "truststore>=0.10.0",
     "tzdata>=2025.2; sys_platform == 'win32'",
 ]
+
+[project.scripts]
+ficore = "fi_core.cli:main"
 
 [project.optional-dependencies]
 mssql = ["mssql-python>=1.19.0"]
 oracle = ["oracledb>=26.2.0"]
 excel = ["openpyxl>=3.1.5"]
 testing = ["grimp>=3.19"]
+entra = ["azure-identity>=1.25.0"]
+desktop = ["azure-identity-broker>=1.3.0", "azure-keyvault-secrets>=4.9.0"]
 all = ["fi-core[mssql,oracle,excel,testing]"]
 
 [build-system]
@@ -140,10 +146,16 @@ forbidden_modules = [
     "fi_core.logs",
     "fi_core.manifest",
     "fi_core.testing",
+    "fi_core.io",
+    "fi_core.auth",
+    "fi_core.cli",
     "mssql_python",
     "oracledb",
     "httpx",
     "openpyxl",
+    "azure",
+    "msal",
+    "truststore",
 ]
 
 [[tool.importlinter.contracts]]
@@ -162,10 +174,16 @@ forbidden_modules = [
     "fi_core.logs",
     "fi_core.manifest",
     "fi_core.testing",
+    "fi_core.io",
+    "fi_core.auth",
+    "fi_core.cli",
     "mssql_python",
     "oracledb",
     "httpx",
     "openpyxl",
+    "azure",
+    "msal",
+    "truststore",
 ]
 
 [tool.pytest.ini_options]

@@ -64,6 +64,26 @@ class ShadowReport:
     def ok(self) -> bool:
         return self.error is None and len(self.diffs) == 0
 
+    def summary(self, *, sample: int = 5) -> str:
+        """Human-readable summary of the shadow comparison, with up to `sample` differing entries."""
+        if self.error is not None:
+            return f"{self.dataset} ({self.primary} vs {self.shadow}): shadow failed: {self.error}"
+        head = (
+            f"{self.dataset} ({self.primary} vs {self.shadow}): "
+            f"{self.primary_rows} primary, {self.shadow_rows} shadow: "
+            f"{self.matched_rows} matched, {self.only_in_primary} only in {self.primary}, "
+            f"{self.only_in_shadow} only in {self.shadow}, {self.value_diffs} value diffs"
+        )
+        lines: list[str] = []
+        for row in self.diffs.head(sample).to_dict("records"):
+            kind, key = row["kind"], row["key"]
+            if kind == "changed":
+                lines.append(f"  changed {key} {row['column']}: {row['before']} -> {row['after']}")
+            else:
+                lines.append(f"  {kind} {key}")
+        more = [f"  and {len(self.diffs) - sample} more differences"] if len(self.diffs) > sample else []
+        return "\n".join([head, *lines, *more])
+
 
 def reconcile(primary: pd.DataFrame, shadow: pd.DataFrame, *, dataset: str, route: ShadowRoute, key: tuple[str, ...], as_of_date: date | None = None) -> ShadowReport:
     found = diff_frames(primary, shadow, key=key, tolerance=route.tolerances)
