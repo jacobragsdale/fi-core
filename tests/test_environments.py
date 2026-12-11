@@ -553,3 +553,10 @@ kind = "noop"
         assert isinstance(local_dest, ParquetDestination)
     with open_destination(env, "desk_email") as noop_dest:
         assert noop_dest == NoopDestination("desk_email")
+
+
+@pytest.mark.parametrize(("section", "kind"), [("sources", "postgres"), ("destinations", "ftp")])
+def test_read_refuses_an_unknown_kind(tmp_path: Path, section: str, kind: str) -> None:
+    path = environments(tmp_path, f'[environments.dev.{section}.x]\nkind = "{kind}"\n')
+    with pytest.raises(ValueError, match=f"{section}.x: kind '{kind}' is none of"):
+        read(path, "dev")

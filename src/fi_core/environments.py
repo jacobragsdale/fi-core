@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Literal, cast, override
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError, ValidationInfo, field_validator
 
 from fi_core._vars import find_vars, substitute
 from fi_core.auth import entra_token_provider, resolve_environ
@@ -68,6 +68,7 @@ PROD = "prod"
 _MSSQL = frozenset({"mssql", "mssql-table"})
 _LEGACY_TABLE_KEYS = frozenset({"table", "mode"})
 """What a legacy `mssql-table` destination says of its one table, not of the database."""
+SOURCE_KINDS = frozenset({"mssql", "oracle", "file", "http"})
 DESTINATION_KINDS = frozenset({"mssql", "oracle", "file", "http", "mssql-table", "parquet-table", "noop"})
 """`mssql-table` is the legacy spelling of `mssql`; any kind with a `:` names an adapter class."""
 _PACKAGE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
@@ -103,13 +104,14 @@ class _Section(BaseModel):
     def _url_alone(cls, value: object) -> object:
         return {"url": value} if isinstance(value, str) else value
 
-    @field_validator("destinations")
+    @field_validator("sources", "destinations")
     @classmethod
-    def _kinds(cls, value: dict[str, dict[str, object]]) -> dict[str, dict[str, object]]:
+    def _kinds(cls, value: dict[str, dict[str, object]], info: ValidationInfo) -> dict[str, dict[str, object]]:
+        allowed = SOURCE_KINDS if info.field_name == "sources" else DESTINATION_KINDS
         for name, definition in value.items():
             kind = definition.get("kind")
-            if not isinstance(kind, str) or (kind not in DESTINATION_KINDS and ":" not in kind):
-                msg = f"destination {name}: kind {kind!r} is none of {sorted(DESTINATION_KINDS)}, nor an adapter class as package.module:ClassName"
+            if not isinstance(kind, str) or (kind not in allowed and ":" not in kind):
+                msg = f"{info.field_name}.{name}: kind {kind!r} is none of {sorted(allowed)}, nor an adapter class as package.module:ClassName"
                 raise ValueError(msg)
         return value
 
