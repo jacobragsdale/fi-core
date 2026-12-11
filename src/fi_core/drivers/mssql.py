@@ -2,7 +2,7 @@
 `Destination`. A query binds `%(name)s`; a tuple binds as one JSON array, which the SQL unpacks with `OPENJSON`.
 
 **Logins.** A database names its login with structured fields (`server`, `database`, `port`, `auth`, `user`,
-`password`, `encrypt`, `trust_server_certificate`, `options`), from which `fi_job_contract.connections` builds a
+`password`, `encrypt`, `trust_server_certificate`, `options`), from which `fi_core.drivers._login` builds a
 connection string that is secure by default, or with a whole `connection_string`; never both. Its `write` table names
 the login that writes, inheriting the server, database and TLS settings but never a credential. That table is left as
 written, `${VAR}`s and all, until a write begins, so a run that only reads never needs the write login's secrets. A
@@ -47,15 +47,14 @@ from typing import Literal, Protocol, Self
 
 import mssql_python
 import pyarrow as pa
-from fi_job_contract.connections import MSSQL_STRUCTURED_KEYS, describe_mssql_target, resolve_mssql_connection_string
-from fi_job_contract.environments import substitute_env_vars
 from pydantic import ConfigDict, ModelWrapValidatorHandler, PrivateAttr, SecretStr, model_validator
 
+from fi_core._vars import substitute
 from fi_core.data.dataset import Http
 from fi_core.data.row import Kind, Row, columns, conform
 from fi_core.data.source import Bind, SourceConfig, TooManyRowsError, Transient
 from fi_core.data.table import DestColumn, TableSpec, Within, quoted
-from fi_core.drivers import _sql
+from fi_core.drivers import _login, _sql
 from fi_core.drivers._sql import binds_named
 from fi_core.logs import ms_since
 
@@ -64,9 +63,7 @@ __all__ = ["LOGIN_TIMEOUT_S", "MssqlConfig", "MssqlDatabase", "MssqlTable", "Mss
 log = logging.getLogger(__name__)
 LOGIN_TIMEOUT_S = 30
 """The longest a login waits, however long its statements may take."""
-_LOGIN_KEYS = MSSQL_STRUCTURED_KEYS | {"connection_string"}
-_INHERITED = MSSQL_STRUCTURED_KEYS - {"auth", "user", "password"}
-"""What a `write` table takes from its database's: where it is and how to reach it, never who logs in."""
+_LOGIN_KEYS = _login.LOGIN_KEYS | {"connection_string"}
 _LEVELS = {"snapshot": "SNAPSHOT", "read_committed": "READ COMMITTED"}
 _END_READ_ONLY = "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION"
 _STAGE = "#job_stage"
@@ -98,12 +95,9 @@ class MssqlConfig(SourceConfig):
         login = {key: values.pop(key) for key in sorted(_LOGIN_KEYS) if key in values}
         if isinstance(raw := login.get("connection_string"), SecretStr):
             login["connection_string"] = raw.get_secret_value()
-        try:
-            values["connection_string"] = resolve_mssql_connection_string(login)
-        except TypeError as error:  # pydantic reports a ValueError as a validation error, and a TypeError not at all
-            raise ValueError(str(error)) from error
+        values["connection_string"] = _login.connection_string(login)
         config = handler(values)
-        config._inherited = {key: value for key, value in login.items() if key in _INHERITED}  # noqa: SLF001 -- its own private field
+        config._inherited = {key: value for key, value in login.items() if key in _login.INHERITED}  # noqa: SLF001 -- its own private field
         return config
 
     def write_login(self, environ: Mapping[str, str] | None = None) -> MssqlConfig:
@@ -112,10 +106,10 @@ class MssqlConfig(SourceConfig):
         if self.write is None or not {str(key) for key in self.write} & _LOGIN_KEYS:
             return self
         where = f"the write login of SQL Server {target(self.connection_string.get_secret_value())}"
-        block = substitute_env_vars({str(key): value for key, value in self.write.items() if key in _LOGIN_KEYS}, where=where, environ=environ)
+        block = substitute({str(key): value for key, value in self.write.items() if key in _LOGIN_KEYS}, where=where, environ=environ)
         if not isinstance(block, Mapping):  # pragma: no cover -- a mapping substitutes to a mapping
             raise TypeError(where)
-        connection_string = resolve_mssql_connection_string({str(key): value for key, value in block.items()}, parent=self._inherited)
+        connection_string = _login.connection_string({str(key): value for key, value in block.items()}, parent=self._inherited)
         return self.model_copy(update={"connection_string": SecretStr(connection_string), "write": None})
 
 
@@ -186,7 +180,7 @@ def fetches_char_as_utf8(platform: str, encoding: str) -> bool:
 
 def target(connection_string: str) -> str:
     """The server and database a connection string names, for errors: never its credentials."""
-    return describe_mssql_target(connection_string)
+    return _login.target(connection_string)
 
 
 _TRANSIENT_STATES = frozenset({"HYT00", "HYT01", "HY008", "08S01", "08001", "08003", "08004", "08007", "40001", "40003"})

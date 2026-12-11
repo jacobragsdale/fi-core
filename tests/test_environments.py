@@ -118,7 +118,7 @@ def test_without_a_snapshot_root_the_fallback_answers(tmp_path: Path) -> None:
 
 def test_read_refuses_an_unknown_key(tmp_path: Path) -> None:
     path = environments(tmp_path, '[environments.dev]\nproivders = { prices = "vendor" }\n')
-    with pytest.raises(ValueError, match=r"unknown keys \['proivders'\]"):
+    with pytest.raises(ValueError, match=r"proivders\n  Extra inputs are not permitted"):
         read(path, "dev")
 
 

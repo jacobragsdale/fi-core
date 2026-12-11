@@ -1,4 +1,4 @@
-"""Logging, the deployment manifest's variables, and the import check."""
+"""Logging, the variables a run reads, the deployment manifest, and the import check."""
 
 import json
 import logging
@@ -7,11 +7,12 @@ from collections.abc import Generator
 from pathlib import Path
 
 import pytest
-from fi_job_contract.manifest import RepoManifest, load_manifest
 
 from fi_core import logs
+from fi_core.environments import SELECTORS, Environment, variables
 from fi_core.errors import ContractError, InvalidData, NotReady, RunError
-from fi_core.manifest import extract_required_vars, repo_name, repo_root, write_manifest
+from fi_core.manifest import JobManifest, Manifest, repo_name, repo_root, scheduled, write_manifest
+from fi_core.meta import Asset, Meta, Owner, Schedule
 from fi_core.testing import check_imports
 
 
@@ -139,37 +140,82 @@ SOURCES = {
 }
 
 
-@pytest.mark.parametrize(
-    ("read_only", "secrets"), [(True, ["CONTOSO_DB_PWD", "CONTOSO_LAKE_KEY"]), (False, ["CONTOSO_DB_PWD", "CONTOSO_DB_WRITE_PWD", "CONTOSO_LAKE_KEY"])], ids=["read-only", "writes"]
+ENVIRONMENT = Environment(
+    "prod",
+    "environments.toml",
+    sources=SOURCES,
+    destinations={"lake": {"kind": "parquet", "root": "abfs://lake@contoso.dfs.core.windows.net/x", "key": "${CONTOSO_LAKE_KEY}"}},
+    snapshot_root="${CONTOSO_SNAPSHOTS}",
 )
-def test_required_vars_are_those_of_what_the_run_uses(*, read_only: bool, secrets: list[str]) -> None:
-    plain, found = extract_required_vars(
-        ["warehouse"],
-        ["lake"],
-        env_sources=SOURCES,
-        env_destinations={"lake": {"kind": "parquet", "root": "abfs://lake@contoso.dfs.core.windows.net/x", "key": "${CONTOSO_LAKE_KEY}"}},
-        env_snapshot_root="${CONTOSO_SNAPSHOTS}",
-        read_only_sources=read_only,
-        snapshot_root_var="CONTOSO_SNAPSHOT_ROOT",
-    )
 
-    assert plain == ["CONTOSO_DB_HOST", "CONTOSO_SNAPSHOTS", "CONTOSO_SNAPSHOT_ROOT", "FI_ENVIRONMENT", "FI_ENVIRONMENTS"]
-    assert found == secrets
+
+@pytest.mark.parametrize(
+    ("source_writes", "secrets"), [(False, ("CONTOSO_DB_PWD", "CONTOSO_LAKE_KEY")), (True, ("CONTOSO_DB_PWD", "CONTOSO_DB_WRITE_PWD", "CONTOSO_LAKE_KEY"))], ids=["read-only", "writes"]
+)
+def test_the_variables_are_those_of_what_the_run_uses(*, source_writes: bool, secrets: tuple[str, ...]) -> None:
+    found = variables(ENVIRONMENT, sources=["warehouse"], destinations=["lake"], source_writes=source_writes, plain=(*SELECTORS, "CONTOSO_SNAPSHOT_ROOT"))
+
+    assert found.plain == ("CONTOSO_DB_HOST", "CONTOSO_SNAPSHOTS", "CONTOSO_SNAPSHOT_ROOT", "FI_ENVIRONMENT", "FI_ENVIRONMENTS")
+    assert found.secrets == secrets
 
 
 def test_a_source_written_as_a_destination_asks_for_its_write_secrets() -> None:
-    plain, secrets = extract_required_vars([], ["warehouse"], env_sources=SOURCES)
+    found = variables(ENVIRONMENT, sources=[], destinations=["warehouse"], snapshot_root=False)
 
-    assert plain == ["CONTOSO_DB_HOST", "FI_ENVIRONMENT", "FI_ENVIRONMENTS"]
-    assert secrets == ["CONTOSO_DB_PWD", "CONTOSO_DB_WRITE_PWD"]
+    assert (found.plain, found.secrets) == (("CONTOSO_DB_HOST",), ("CONTOSO_DB_PWD", "CONTOSO_DB_WRITE_PWD"))
+
+
+def test_write_only_variables_are_those_no_read_names() -> None:
+    found = variables(ENVIRONMENT, source_writes=True, snapshot_root=False)
+
+    assert found.write_only == ("CONTOSO_DB_WRITE_PWD", "CONTOSO_LAKE_KEY")
+    assert "UNUSED_HOST" in found.plain
+
+
+OWNER = Owner(team="Contoso Quant", primary="dana", email="quant@contoso.com")
+JOB = JobManifest(name="prices", framework="contoso-framework", module="jobs.prices", args=("run", "prices"), produces=(Asset.table("warehouse", "prices"),), compute_profile="small")
+
+
+def test_a_job_without_meta_is_itself_dated_by_its_partitioning() -> None:
+    assert scheduled(JOB, None, args=lambda _: ()) == [JOB]
+    assert scheduled(JOB.model_copy(update={"partitioning": "none"}), None, args=lambda _: ())[0].date_arg is None
+
+
+def test_meta_overrides_the_frameworks_defaults_and_names_the_blast_radius() -> None:
+    meta = Meta(owner=OWNER, runbook="Prices stop", sla="07:30", schedule="0 6 * * 1-5", compute_profile="large", retry_safe=True, partitioning="none")
+
+    (job,) = scheduled(JOB, meta, args=lambda _: ())
+
+    assert (job.schedule, job.compute_profile, job.retry_safe, job.partitioning, job.date_arg) == ("0 6 * * 1-5", "large", True, "none", None)
+    assert (job.owner, job.sla, job.blast_radius) == (OWNER, meta.sla, ("warehouse.prices",))
+
+
+def test_each_schedule_is_a_job_that_takes_its_own_settings_first() -> None:
+    meta = Meta(
+        owner=OWNER,
+        runbook="Prices stop",
+        sla="07:30",
+        timeout_minutes=30,
+        schedules=(Schedule(name="pm", consumes=("contoso.trades",)), Schedule(name="am", cron="0 6 * * 1-5", sla="06:30", compute_profile="large")),
+    )
+
+    am, pm = scheduled(JOB, meta, args=lambda schedule: ("run", "prices", "--params", schedule.params))
+
+    assert (am.name, am.schedule, am.consumes, am.compute_profile, am.timeout_minutes) == ("prices_am", "0 6 * * 1-5", (), "large", 30)
+    assert am.sla is not None
+    assert am.sla.deadline.hour == 6
+    assert (pm.name, pm.schedule, pm.consumes, pm.compute_profile, pm.sla) == ("prices_pm", None, ("contoso.trades",), "small", meta.sla)
+    assert pm.args == ("run", "prices", "--params", "params/default.json")
 
 
 def test_a_manifest_is_written_whole_and_reads_back(tmp_path: Path) -> None:
-    manifest = RepoManifest(framework="contoso-framework", framework_version="0.1.0", repo="contoso-models", jobs=())
+    meta = Meta(owner=OWNER, runbook="Prices stop", sla="07:30", schedule="0 6 * * 1-5")
+    manifest = Manifest(framework="contoso-framework", framework_version="0.1.0", repo="contoso-jobs", jobs=tuple(scheduled(JOB, meta, args=lambda _: ())))
 
     write_manifest(tmp_path / "out" / "manifest.json", manifest)
 
-    assert load_manifest((tmp_path / "out" / "manifest.json").read_text()) == manifest
+    assert Manifest.model_validate_json((tmp_path / "out" / "manifest.json").read_text()) == manifest
+    assert json.loads((tmp_path / "out" / "manifest.json").read_text())["schema_version"] == 3
     assert [path.name for path in (tmp_path / "out").iterdir()] == ["manifest.json"]
 
 

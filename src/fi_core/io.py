@@ -17,7 +17,6 @@ from typing import Self
 import pandas as pd
 import pyarrow as pa
 from dotenv import dotenv_values
-from fi_job_contract.env_secrets import extract_env_vars
 
 from fi_core.data.dataset import Dataset, Http, Provider, sql_binds
 from fi_core.data.layers import FolderLayer, Layer, Patches, SnapshotLayer, first_date
@@ -26,7 +25,7 @@ from fi_core.data.row import arrow_schema, conform
 from fi_core.data.shadow import ShadowReport, ShadowRoute
 from fi_core.data.source import Bind
 from fi_core.diff import Tolerance
-from fi_core.environments import WRITE, Environment, discover_default_location, open_loader, read, resolve_environment_selector
+from fi_core.environments import Environment, discover_default_location, open_loader, read, resolve_environment_selector, variables
 from fi_core.storage import Root
 
 type Entries = str | Path | Sequence[str | Path] | None
@@ -225,9 +224,8 @@ class Session:
         source_target = _describe_source_target(source_def)
         req_vars: dict[str, bool] = {}
         if source_def is not None:
-            read_only_def = {k: v for k, v in source_def.items() if k != WRITE}
-            non_secrets, secrets = extract_env_vars(read_only_def)
-            for var_name in sorted(non_secrets | secrets):
+            found = variables(self._environment, sources=[spec.source], destinations=(), snapshot_root=False)
+            for var_name in sorted({*found.plain, *found.secrets}):
                 req_vars[var_name] = var_name in self._merged_environ
         binds = _assemble_binds(as_of=as_of, portfolios=portfolios, scope=scope, needs=needs, layers=layers)
         batches = _estimate_batches(dataset, loader, binds)

@@ -1,12 +1,11 @@
-"""`Meta` validates as `fi_job_contract`'s specs do, with shorthands, and becomes a `MetaSpec`."""
+"""`Meta`, its parts and assets validate as declared, with shorthands."""
 
 from datetime import time
 
 import pytest
-from fi_job_contract.assets import AssetRef, parse_declared_asset
 from pydantic import ValidationError
 
-from fi_core.meta import Meta, Owner, Runbook, Schedule, Sla, derived_asset_refs, to_meta_spec
+from fi_core.meta import Asset, Meta, Owner, Runbook, Schedule, Sla, asset_name, check_cron, produced_assets
 
 OWNER = Owner.model_validate({"team": "Contoso Quant", "primary": "dana", "email": "quant@contoso.com"})
 RUNBOOK = Runbook(impact="Rebalances stop")
@@ -60,28 +59,48 @@ def test_a_schedule_that_breaks_a_rule_is_refused(fields: dict[str, object], err
         Schedule.model_validate(fields)
 
 
-def test_owner_sla_and_runbook_take_the_specs_rules() -> None:
-    with pytest.raises(ValidationError):
-        Owner(team="Contoso Quant", primary="dana")  # no alert target
-    with pytest.raises(ValidationError):
+def test_owner_sla_and_runbook_keep_their_rules() -> None:
+    with pytest.raises(ValidationError, match="alert target"):
+        Owner(team="Contoso Quant", primary="dana")
+    with pytest.raises(ValidationError, match="IANA"):
         Sla(deadline=time(7), timezone="Mars/Olympus")
-    with pytest.raises(ValidationError):
-        Runbook(impact="")
+    with pytest.raises(ValidationError, match="greater than or equal to 0"):
+        Sla(deadline=time(7), warn_before_minutes=-1)
+    with pytest.raises(ValidationError, match="needs an impact"):
+        Runbook(impact=" ")
 
 
 def test_produced_assets_put_the_derived_first_and_keep_the_first_of_each_name() -> None:
-    derived = (AssetRef(name="contoso.weights", uri="mssql://contoso/weights"),)
+    derived = (Asset(name="contoso.weights", uri="mssql://contoso/weights"),)
     meta = Meta(owner=OWNER, runbook=RUNBOOK, produces=("contoso.weights", "contoso.trades"))
 
-    assert derived_asset_refs(derived, meta) == (derived[0], parse_declared_asset("contoso.trades"))
+    assert produced_assets(derived, meta) == (derived[0], Asset(name="contoso.trades", uri="fi://datasets/contoso.trades"))
 
 
-def test_the_spec_takes_a_schedules_sla_and_defaults_its_blast_radius_to_what_it_produces() -> None:
-    meta = Meta(owner=OWNER, runbook=RUNBOOK, sla=Sla(deadline=time(7, 30)), produces=("contoso.trades",))
+@pytest.mark.parametrize(
+    ("item", "expected"),
+    [("contoso.prices", Asset(name="contoso.prices", uri="fi://datasets/contoso.prices")), ("fi://table/warehouse/Prices", Asset(name="prices", uri="fi://table/warehouse/Prices"))],
+)
+def test_a_declared_asset_is_a_name_or_a_uri(item: str, expected: Asset) -> None:
+    assert Asset.declared(item) == expected
 
-    spec = to_meta_spec(meta, (AssetRef(name="contoso.weights", uri="mssql://contoso/weights"),), sla=Sla(deadline=time(9)))
 
-    assert spec.blast_radius == ("contoso.weights", "contoso.trades")
-    assert spec.sla is not None
-    assert spec.sla.deadline == "09:00:00"
-    assert spec.owner.team == "Contoso Quant"
+def test_assets_of_tables_and_outputs_and_bad_names() -> None:
+    assert Asset.table("warehouse", "prices") == Asset(name="warehouse.prices", uri="fi://table/warehouse/prices")
+    assert Asset.output("income", "orders") == Asset(name="income_orders", uri="fi://trellis/income/orders")
+    assert asset_name("  9 Contoso Prices!! ") == "contoso_prices_"
+    with pytest.raises(ValidationError, match="must match"):
+        Asset(name="Prices", uri="fi://datasets/prices")
+    with pytest.raises(ValidationError, match="without spaces or placeholders"):
+        Asset(name="prices", uri="fi://table/{db}/prices")
+
+
+@pytest.mark.parametrize("cron", ["0 6 * * 1-5", "*/15 9-17 * JAN,FEB MON-FRI"])
+def test_a_five_field_cron_passes(cron: str) -> None:
+    assert check_cron(cron) == cron
+
+
+@pytest.mark.parametrize(("cron", "error"), [("@daily", "must have 5 fields"), ("0 0 6 * * 1", "got 6"), ("60 * * * *", "minute field")])
+def test_any_other_cron_is_refused(cron: str, error: str) -> None:
+    with pytest.raises(ValueError, match=error):
+        check_cron(cron)

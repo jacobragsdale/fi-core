@@ -3,7 +3,6 @@ import socket
 import subprocess
 import sys
 from dataclasses import dataclass
-from datetime import date
 from pathlib import Path
 from typing import Annotated
 
@@ -26,7 +25,7 @@ from fi_core.auth import (
 )
 from fi_core.data import Agg, Dataset, Format, Provider, Row, arrow_schema
 from fi_core.data.layers import SnapshotLayer
-from fi_core.environments import KeyVaultConfig, merge, read, split_required_vars
+from fi_core.environments import KeyVaultConfig, merge, read, variables
 from fi_core.errors import ContractError
 from fi_core.http import build_client, tls_context
 from fi_core.storage import Root
@@ -173,9 +172,9 @@ def test_package_environments_base_dir_merge_and_split_vars(tmp_path: Path, monk
     loaded = io.load(ds, environments="contoso_sample_pkg:environments.toml", environment="sample")
     assert list(loaded["item_id"]) == ["A"]
 
-    ro_vars, wo_vars = split_required_vars(base_env)
-    assert ro_vars == ["RO_PWD", "RO_USER"]
-    assert wo_vars == ["OMS_KEY", "WR_PWD", "WR_USER"]
+    found = variables(base_env, source_writes=True)
+    assert sorted({*found.plain, *found.secrets} - set(found.write_only)) == ["RO_PWD", "RO_USER"]
+    assert found.write_only == ("OMS_KEY", "WR_PWD", "WR_USER")
 
     overlay_path = tmp_path / "overlay.toml"
     overlay_path.write_text('[environments.sample.sources.wh]\nkind = "http"\nurl = "https://api.contoso.com"\n', encoding="utf-8")

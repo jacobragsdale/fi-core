@@ -1,6 +1,6 @@
 """The environments file: every source and destination, named, with a section per environment, so a model or job repo
 holds no address or limit, only credentials and which environment to use. The file's dialect is
-`fi_job_contract.environments`': a key a section may not hold, such as a misspelled `providers`, fails.
+one pydantic model: a key a section may not hold, such as a misspelled `providers`, fails.
 
     [environments.prod.sources.warehouse]
     kind = "mssql"
@@ -31,8 +31,11 @@ manager that yields its source. Destinations: `mssql` (and its legacy spelling `
 
 import importlib
 import importlib.metadata
+import importlib.resources
 import os
+import re
 import threading
+import tomllib
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -40,10 +43,9 @@ from pathlib import Path
 from typing import Literal, cast, override
 
 import httpx
-from fi_job_contract.env_secrets import extract_env_vars
-from fi_job_contract.environments import FI_ENVIRONMENT_ENV, environment_base_dir, read_environment_section, resolve_environments_location, resolve_snapshot_root, substitute_env_vars
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError, field_validator
 
+from fi_core._vars import find_vars, substitute
 from fi_core.auth import entra_token_provider, resolve_environ
 from fi_core.data.layers import FolderLayer, Layer
 from fi_core.data.loader import Cache, Loader, Policy
@@ -53,6 +55,10 @@ from fi_core.files import CredentialKind, FileConfig, FileSource, ParquetDestina
 from fi_core.http import HttpConfig, HttpSource, open_client, tls_context
 from fi_core.storage import Root
 
+FI_ENVIRONMENTS_ENV = "FI_ENVIRONMENTS"
+FI_ENVIRONMENT_ENV = "FI_ENVIRONMENT"
+SELECTORS = (FI_ENVIRONMENTS_ENV, FI_ENVIRONMENT_ENV)
+"""The variables that choose the file and its section, which every run reads."""
 FILE = "file"
 """The source that always exists: files by path or URL."""
 WRITE = "write"
@@ -62,15 +68,50 @@ PROD = "prod"
 _MSSQL = frozenset({"mssql", "mssql-table"})
 _LEGACY_TABLE_KEYS = frozenset({"table", "mode"})
 """What a legacy `mssql-table` destination says of its one table, not of the database."""
+DESTINATION_KINDS = frozenset({"mssql", "oracle", "file", "http", "mssql-table", "parquet-table", "noop"})
+"""`mssql-table` is the legacy spelling of `mssql`; any kind with a `:` names an adapter class."""
+_PACKAGE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
+_DRIVE = re.compile(r"^[A-Za-z]:([\\/]|$)")
 
 
-@dataclass(frozen=True)
-class KeyVaultConfig:
-    """Azure Key Vault settings declared on an environment section."""
+class KeyVaultConfig(BaseModel):
+    """Azure Key Vault settings declared on an environment section: its URL alone, or a table."""
 
-    url: str
-    secrets: Mapping[str, str] = field(default_factory=dict)
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    url: str = Field(min_length=1)
+    secrets: dict[str, str] = {}
     """Optional `{ENV_VAR: keyvault-secret-name}` overrides; unlisted vars map to `var.lower().replace('_', '-')`."""
+
+
+class _Section(BaseModel):
+    """One `[environments.<name>]` section as written."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    snapshot_root: str | None = Field(default=None, min_length=1)
+    sources: dict[str, dict[str, object]] = {}
+    destinations: dict[str, dict[str, object]] = {}
+    alerting: dict[str, object] = {}
+    data: list[str] = []
+    provider: str | None = Field(default=None, min_length=1)
+    providers: dict[str, object] = {}
+    keyvault: KeyVaultConfig | None = None
+
+    @field_validator("keyvault", mode="before")
+    @classmethod
+    def _url_alone(cls, value: object) -> object:
+        return {"url": value} if isinstance(value, str) else value
+
+    @field_validator("destinations")
+    @classmethod
+    def _kinds(cls, value: dict[str, dict[str, object]]) -> dict[str, dict[str, object]]:
+        for name, definition in value.items():
+            kind = definition.get("kind")
+            if not isinstance(kind, str) or (kind not in DESTINATION_KINDS and ":" not in kind):
+                msg = f"destination {name}: kind {kind!r} is none of {sorted(DESTINATION_KINDS)}, nor an adapter class as package.module:ClassName"
+                raise ValueError(msg)
+        return value
 
 
 @dataclass(frozen=True)
@@ -104,10 +145,11 @@ class Environment:
     def resolved_snapshot_root(self, *, explicit: str | None = None, env_var_value: str | None = None, fallback: str | None = None, environ: Mapping[str, str] | None = None) -> str | None:
         """The snapshot root: `explicit`, else `env_var_value` (a framework's variable), else this environment's (its
         `${VAR}` replaced, and relative to `base`), else `fallback`. The caller anchors the others."""
-        if (given := resolve_snapshot_root(explicit=explicit, env_var_value=env_var_value)) is not None:
+        if (given := _blank_none(explicit) or _blank_none(env_var_value)) is not None:
             return given
-        own = resolve_snapshot_root(environment_snapshot_root=self.snapshot_root, environ=environ, where=f"{self.file} [environments.{self.name}] snapshot_root")
-        return _rooted(own, self.base) if own is not None else fallback
+        if (own := _blank_none(self.snapshot_root)) is None:
+            return fallback
+        return _rooted(cast("str", substitute(own, where=f"{self.file} [environments.{self.name}] snapshot_root", environ=environ)), self.base)
 
 
 def resolve_environment_selector(
@@ -117,55 +159,72 @@ def resolve_environment_selector(
     first of a framework's own variables that is set (`location_vars`, `environment_vars`). Blank counts as unset;
     None where nothing names one."""
     env = os.environ if environ is None else environ
-    found = resolve_environments_location(location, env_var_names=location_vars, environ=env)
-    if environment is not None and environment.strip():
-        return found, environment.strip()
-    named = (value.strip() for name in (FI_ENVIRONMENT_ENV, *environment_vars) if (value := env.get(name)) is not None and value.strip())
-    return found, next(named, None)
+
+    def first(given: str | None, names: Sequence[str]) -> str | None:
+        return _blank_none(given) or next((found for name in names if (found := _blank_none(env.get(name))) is not None), None)
+
+    return first(location, (FI_ENVIRONMENTS_ENV, *location_vars)), first(environment, (FI_ENVIRONMENT_ENV, *environment_vars))
 
 
 def read(location: str | Path, environment: str, *, relative_to: Path | None = None) -> Environment:
     """The section `environment` of the environments file at `location`: a path, relative to `relative_to` or the
     working directory, or `package:file.toml`."""
-    raw = read_environment_section(str(location), environment, relative_to=relative_to)
-    where = raw.file
-    sources: dict[str, Mapping[str, object]] = {}
+    text, where, folder = _read_text(str(location), relative_to=relative_to)
+    try:
+        parsed = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        msg = f"{where} is not valid TOML: {error}"
+        raise ValueError(msg) from error
+    sections = parsed.get("environments", {})
+    if not isinstance(sections, dict) or environment not in sections:
+        found = sorted(cast("dict[str, object]", sections)) if isinstance(sections, dict) else []
+        msg = f"{where} has no environment {environment!r}: it has {found or 'none'}; set {FI_ENVIRONMENT_ENV} to one of them"
+        raise LookupError(msg)
+    raw = _validated(_Section, cast("dict[str, object]", sections[environment]), where=f"{where} [environments.{environment}]")
     for name, definition in raw.sources.items():
         if name == FILE:
             msg = f"{where} [environments.{environment}.sources.{FILE}]: the source named {FILE} always exists, as files by path; name this one otherwise"
             raise ValueError(msg)
-        try:
-            SourceConfig.model_validate(dict(definition))
-        except ValidationError as error:
-            msg = f"{where} [environments.{environment}.sources.{name}]: {error}"
-            raise ValueError(msg) from None
-        sources[name] = dict(definition)
-    resolved_base = environment_base_dir(str(location), relative_to=relative_to)
-    base = (resolved_base if resolved_base is not None else relative_to or Path.cwd()).absolute()
+        _validated(SourceConfig, definition, where=f"{where} [environments.{environment}.sources.{name}]")
+    base = (folder if folder is not None else relative_to or Path.cwd()).absolute()
     return Environment(
-        name=raw.name,
+        name=environment,
         file=where,
         base=base,
         snapshot_root=raw.snapshot_root,
-        sources=sources,
-        destinations={name: dict(definition) for name, definition in raw.destinations.items()},
+        sources=raw.sources,
+        destinations=raw.destinations,
         data=tuple(_folder(folder, base, where=where) for folder in raw.data),
         provider=raw.provider,
         providers=_providers(raw.providers, where=f"{where} [environments.{environment}.providers"),
-        alerting=dict(raw.alerting) or None,
-        keyvault=_keyvault_config(raw.keyvault),
+        alerting=raw.alerting or None,
+        keyvault=raw.keyvault,
     )
 
 
-def _keyvault_config(raw: str | Mapping[str, object] | None) -> KeyVaultConfig | None:
-    if raw is None:
-        return None
-    if isinstance(raw, str):
-        return KeyVaultConfig(url=raw)
-    url = str(raw["url"])
-    raw_secrets = raw.get("secrets", {})
-    secrets = {str(k): str(v) for k, v in cast("Mapping[object, object]", raw_secrets).items()} if isinstance(raw_secrets, Mapping) else {}
-    return KeyVaultConfig(url=url, secrets=secrets)
+def _read_text(location: str, *, relative_to: Path | None) -> tuple[str, str, Path | None]:
+    """The file at `location` (a path, or `package:file.toml`): its text, its name for messages, and the folder its
+    relative paths are relative to, None for a package's file that is not on disk."""
+    package, colon, resource = location.partition(":")
+    if colon and resource and not _DRIVE.match(location) and _PACKAGE.match(package):
+        try:
+            target = importlib.resources.files(package).joinpath(resource)
+            text = target.read_text(encoding="utf-8")
+        except (ModuleNotFoundError, FileNotFoundError, NotADirectoryError) as error:
+            msg = f"{FI_ENVIRONMENTS_ENV}={location}: there is no {resource} in package {package}: is it installed?"
+            raise FileNotFoundError(msg) from error
+        return text, location, target.parent if isinstance(target, Path) else None
+    path = Path(location)
+    if not path.is_absolute() and relative_to is not None:
+        path = relative_to / path
+    if not path.is_file():
+        msg = f"{FI_ENVIRONMENTS_ENV}={location}: there is no file {path}"
+        raise FileNotFoundError(msg)
+    return path.read_text(encoding="utf-8"), str(path), path.parent
+
+
+def _blank_none(value: str | None) -> str | None:
+    return value.strip() if value is not None and value.strip() else None
 
 
 def discover_default_location() -> str | None:
@@ -192,23 +251,49 @@ def merge(base: Environment, overlay: Environment) -> Environment:
     )
 
 
-def split_required_vars(environment: Environment) -> tuple[list[str], list[str]]:
-    """Return `(read_only_vars, write_only_vars)`: variables needed by read-only sources versus variables needed only by
-    source `write` blocks or destinations. CI asserts a read-only quant Key Vault holds none of `write_only_vars`."""
-    read_vars: set[str] = set()
-    for definition in environment.sources.values():
-        read_only_def = {k: v for k, v in definition.items() if k != WRITE}
-        non_secrets, secrets = extract_env_vars(read_only_def)
-        read_vars.update(non_secrets, secrets)
-    write_vars: set[str] = set()
-    for definition in environment.sources.values():
-        if WRITE in definition:
-            non_secrets, secrets = extract_env_vars(definition[WRITE])
-            write_vars.update(non_secrets, secrets)
-    for definition in environment.destinations.values():
-        non_secrets, secrets = extract_env_vars(definition)
-        write_vars.update(non_secrets, secrets)
-    return sorted(read_vars), sorted(write_vars - read_vars)
+@dataclass(frozen=True)
+class Variables:
+    """The `${VAR}`s a run reads, each sorted, classified fail-closed: a variable is a secret unless its name or key
+    shows it is safe."""
+
+    plain: tuple[str, ...]
+    """Settings, as a ConfigMap holds them."""
+    secrets: tuple[str, ...]
+    write_only: tuple[str, ...]
+    """Those only a write needs (a `write` login, a destination), which a read-only Key Vault must not hold."""
+
+
+def variables(
+    environment: Environment | None,
+    *,
+    sources: Iterable[str] | None = None,
+    destinations: Iterable[str] | None = None,
+    source_writes: bool = False,
+    snapshot_root: bool = True,
+    plain: Iterable[str] = (),
+) -> Variables:
+    """The variables `environment`'s definitions name: of `sources` (None: all), read only unless `source_writes`, of
+    `destinations` (None: all; one not defined as a destination is the source of that name, written with its `write`
+    login), and of its `snapshot_root` unless told not to. `plain` adds variables a framework reads itself."""
+    reads: dict[str, object] = {}
+    writes: dict[str, object] = {}
+    if environment is not None:
+        for name in environment.sources if sources is None else sources:
+            if (definition := environment.sources.get(name)) is not None:
+                reads[f"sources.{name}"] = {key: value for key, value in definition.items() if key != WRITE}
+                if source_writes and WRITE in definition:
+                    writes[f"sources.{name}.{WRITE}"] = definition[WRITE]
+        for name in environment.destinations if destinations is None else destinations:
+            if (definition := environment.destinations.get(name) or environment.sources.get(name)) is not None:
+                writes[f"destinations.{name}"] = definition
+        if snapshot_root:
+            reads["snapshot_root"] = environment.snapshot_root
+    read_plain, read_secrets = find_vars(reads)
+    write_plain, write_secrets = find_vars(writes)
+    secrets = read_secrets | write_secrets
+    return Variables(
+        plain=tuple(sorted((read_plain | write_plain | set(plain)) - secrets)), secrets=tuple(sorted(secrets)), write_only=tuple(sorted((write_plain | write_secrets) - read_plain - read_secrets))
+    )
 
 
 def _folder(folder: str, base: Path, *, where: str) -> Path:
@@ -262,7 +347,7 @@ def _shadow(spec: dict[str, object], *, where: str) -> ShadowRoute:
 
 def _substitute(value: Mapping[str, object], *, where: str, environ: Mapping[str, str] | None, skip_write: bool) -> dict[str, object]:
     try:
-        return cast("dict[str, object]", substitute_env_vars(value, where=where, environ=environ, skip_keys=(WRITE,) if skip_write else ()))
+        return cast("dict[str, object]", substitute(value, where=where, environ=environ, skip_keys=(WRITE,) if skip_write else ()))
     except LookupError as error:
         msg = f"{error}: set it in the process's environment, such as from a .env file or a secret"
         raise LookupError(msg) from None

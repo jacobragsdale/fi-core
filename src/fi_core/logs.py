@@ -29,9 +29,10 @@ from typing import Literal, override
 
 import numpy as np
 import pandas as pd
-from fi_job_contract.exit_codes import EXIT_ERROR
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from fi_core.errors import ExitCode
 
 _PACKAGE = Path(__file__).parent
 _STANDARD = {*vars(logging.makeLogRecord({})), "message", "asctime"}  # LogRecord's own attributes, not `extra` fields
@@ -174,7 +175,7 @@ def failure(logger: logging.Logger, message: str, error: BaseException) -> None:
     """Log what ended a run, once. An error with its own exit code (not ready, unavailable, invalid data, a partial
     publish) is an outcome a scheduler acts on: one WARNING line, `message: error`, with its notes. Anything else is a
     bug: ERROR, with its traceback."""
-    if getattr(error, "exit_code", EXIT_ERROR) != EXIT_ERROR:
+    if ExitCode.of(error) is not ExitCode.ERROR:
         logger.warning("; ".join([f"{message}: {error}", *getattr(error, "__notes__", [])]), stacklevel=2)
     else:
         logger.error(message, exc_info=error, stacklevel=2)

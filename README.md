@@ -1,7 +1,8 @@
 # fi-core
 
 The shared core of the Contoso fixed-income frameworks: typed rows over Arrow, datasets and their loader, sources,
-storage, files, a write protocol, logging and the manifest helpers. A framework (jobs, models) builds on it; fi-core
+storage, files, a write protocol, logging, and what a scheduler reads: exit codes, the termination log and the
+deployment manifest. A framework (jobs, models) builds on it; fi-core
 holds no job or model logic of its own.
 
 ## Install
@@ -50,8 +51,11 @@ masks, runs pydantic only on columns that declare rules, and finds each failing 
 | `fi_core.data.layers` | `FolderLayer`, `SnapshotLayer`, `Patches` | yes |
 | `fi_core.storage` | `Root`: local or ADLS paths, atomic writes | yes |
 | `fi_core.files` | `FileSource`, `write_file`, `ParquetTable` | yes |
-| `fi_core.errors`, `fi_core.meta` | failures with exit codes; a job's operational contract | no |
-| `fi_core.logs`, `fi_core.manifest`, `fi_core.testing` | logging, deployment variables, `check_imports` | yes |
+| `fi_core.errors`, `fi_core.meta` | failures and `ExitCode`; `Meta` (owner, SLA, runbook, schedules) and assets | no |
+| `fi_core.environments` | the environments file, opening its sources and destinations, `variables` | yes |
+| `fi_core.manifest` | `manifest.json`: `JobManifest`, `Manifest`, `scheduled` | yes |
+| `fi_core.status` | the termination log: `Status`, `Tracker` | yes |
+| `fi_core.logs`, `fi_core.testing` | logging, `check_imports` | yes |
 
 Pure modules never import I/O modules or drivers: `uv run lint-imports` enforces it.
 

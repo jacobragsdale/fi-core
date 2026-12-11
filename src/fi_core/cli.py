@@ -11,7 +11,7 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 from fi_core.auth import desktop_marker_path, desktop_opt_in_active, desktop_package_installed, read_opt_in_marker, remove_opt_in_marker, resolve_environ
-from fi_core.environments import discover_default_location, preflight, read, resolve_environment_selector, split_required_vars
+from fi_core.environments import discover_default_location, preflight, read, resolve_environment_selector, variables
 from fi_core.http import tls_context
 
 
@@ -102,7 +102,9 @@ def _run_doctor(args: _DoctorArgs) -> int:
     sys.stdout.write(f"Environment: {env.name}\nFile: {env.file}\nBase dir: {env.base}\n")
     if env.keyvault is not None:
         sys.stdout.write(f"Key Vault: {env.keyvault.url} (desktop opt-in active: {desktop_opt_in_active()})\n")
-    ro_vars, wo_vars = split_required_vars(env)
+    found = variables(env, source_writes=True)
+    wo_vars = list(found.write_only)
+    ro_vars = sorted({*found.plain, *found.secrets} - set(wo_vars))
     effective = resolve_environ(env.keyvault.url, secret_map=env.keyvault.secrets, base=env_map) if env.keyvault is not None else env_map
     if ro_vars:
         sys.stdout.write("Read-only source variables:\n")

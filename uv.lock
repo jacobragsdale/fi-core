@@ -438,10 +438,9 @@ wheels = [
 
 [[package]]
 name = "fi-core"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
-    { name = "fi-job-contract" },
     { name = "httpx" },
     { name = "numpy" },
     { name = "pandas" },
@@ -498,7 +497,6 @@ requires-dist = [
     { name = "azure-identity-broker", marker = "extra == 'desktop'", specifier = ">=1.3.0" },
     { name = "azure-keyvault-secrets", marker = "extra == 'desktop'", specifier = ">=4.9.0" },
     { name = "fi-core", extras = ["mssql", "oracle", "excel", "testing"], marker = "extra == 'all'" },
-    { name = "fi-job-contract", editable = "../fi-job-contract" },
     { name = "grimp", marker = "extra == 'testing'", specifier = ">=3.19" },
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "mssql-python", marker = "extra == 'mssql'", specifier = ">=1.19.0" },
@@ -519,24 +517,6 @@ provides-extras = ["mssql", "oracle", "excel", "testing", "entra", "desktop", "a
 dev = [
     { name = "import-linter", specifier = ">=2.17" },
     { name = "pandas-stubs", specifier = ">=3.0.5.260914" },
-    { name = "pre-commit", specifier = ">=4.7.0" },
-    { name = "pytest", specifier = ">=9.2.0" },
-    { name = "pytest-cov", specifier = ">=7.1.0" },
-    { name = "pytest-randomly", specifier = ">=5.0.0" },
-    { name = "ruff", specifier = "==0.17.6" },
-    { name = "ty", specifier = "==1.3.0" },
-]
-
-[[package]]
-name = "fi-job-contract"
-version = "0.3.1"
-source = { editable = "../fi-job-contract" }
-
-[package.metadata]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "import-linter", specifier = ">=2.17" },
     { name = "pre-commit", specifier = ">=4.7.0" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-cov", specifier = ">=7.1.0" },

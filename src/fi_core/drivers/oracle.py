@@ -39,10 +39,10 @@ from typing import Literal, Protocol, TypeGuard
 
 import oracledb
 import pyarrow as pa
-from fi_job_contract.environments import substitute_env_vars
 from pydantic import ConfigDict, SecretStr
 
 from fi_core import _arrow
+from fi_core._vars import substitute
 from fi_core.data.dataset import Http
 from fi_core.data.row import Column, Row, columns, conform
 from fi_core.data.source import Bind, SourceConfig, TooManyRowsError, Transient
@@ -89,7 +89,7 @@ class OracleConfig(SourceConfig):
         if self.write is None or not {str(key) for key in self.write} & set(_LOGIN_KEYS):
             return self
         where = f"the write login of Oracle at {self.dsn}"
-        block = substitute_env_vars({str(key): value for key, value in self.write.items() if key in _LOGIN_KEYS}, where=where, environ=environ)
+        block = substitute({str(key): value for key, value in self.write.items() if key in _LOGIN_KEYS}, where=where, environ=environ)
         if not isinstance(block, Mapping):  # pragma: no cover -- a mapping substitutes to a mapping
             raise TypeError(where)
         login = {str(key): value for key, value in block.items()}

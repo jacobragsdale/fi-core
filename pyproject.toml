@@ -1,13 +1,12 @@
 [project]
 name = "fi-core"
-version = "0.1.0"
+version = "0.2.0"
 description = "Shared data engine and runtime for trellis and job-framework: typed rows, datasets, loading, storage, files and logs"
 readme = "README.md"
 authors = [{ name = "Jacob Ragsdale", email = "jacobragsdale@pm.me" }]
 license = "MIT"
 requires-python = ">=3.14"
 dependencies = [
-    "fi-job-contract>=0.3.1",
     "httpx>=0.29.0",
     "numpy>=2.5.4",
     "pandas>=3.1.2",
@@ -37,10 +36,6 @@ build-backend = "uv_build"
 
 [tool.uv.build-backend]
 module-name = "fi_core"
-
-[tool.uv.sources]
-# PORT: replace this path source with the internal package index (or GitHub tag v0.3.1) once published.
-fi-job-contract = { path = "../fi-job-contract", editable = true }
 
 [dependency-groups]
 dev = [
@@ -77,8 +72,8 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-# pytest's assert is its API, and a test compares against literal expected values.
-"**/tests/**" = ["S101", "PLR2004", "INP001", "TID251"]
+# pytest's assert is its API, and a test compares against literal expected values, fake secrets among them.
+"**/tests/**" = ["S101", "S105", "PLR2004", "INP001", "TID251"]
 # The I/O modules are the only ones that may touch the filesystem layer of pyarrow.
 "src/fi_core/storage.py" = ["TID251"]
 "src/fi_core/files.py" = ["TID251"]
@@ -145,6 +140,7 @@ forbidden_modules = [
     "fi_core.drivers",
     "fi_core.logs",
     "fi_core.manifest",
+    "fi_core.status",
     "fi_core.testing",
     "fi_core.io",
     "fi_core.auth",
@@ -173,6 +169,7 @@ forbidden_modules = [
     "fi_core.drivers",
     "fi_core.logs",
     "fi_core.manifest",
+    "fi_core.status",
     "fi_core.testing",
     "fi_core.io",
     "fi_core.auth",

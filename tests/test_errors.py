@@ -4,26 +4,40 @@ import pickle
 
 import pandas as pd
 import pytest
-from fi_job_contract.exit_codes import EXIT_ERROR, EXIT_INVALID_DATA, EXIT_NOT_READY, EXIT_PARTIAL_PUBLISH, EXIT_UNAVAILABLE
 
 from fi_core.data.source import TooManyRowsError, Transient
-from fi_core.errors import ContractError, InvalidData, NotReady, PartialPublishError, RunError, SchemaError, Unavailable
+from fi_core.errors import ContractError, ExitCode, InvalidData, NotReady, PartialPublishError, RunError, SchemaError, Unavailable
 
 
 @pytest.mark.parametrize(
     ("kind", "code"),
     [
-        (RunError, EXIT_ERROR),
-        (NotReady, EXIT_NOT_READY),
-        (Unavailable, EXIT_UNAVAILABLE),
-        (InvalidData, EXIT_INVALID_DATA),
-        (SchemaError, EXIT_INVALID_DATA),
-        (PartialPublishError, EXIT_PARTIAL_PUBLISH),
-        (Transient, EXIT_UNAVAILABLE),
+        (RunError, ExitCode.ERROR),
+        (NotReady, ExitCode.NOT_READY),
+        (Unavailable, ExitCode.UNAVAILABLE),
+        (InvalidData, ExitCode.INVALID_DATA),
+        (SchemaError, ExitCode.INVALID_DATA),
+        (PartialPublishError, ExitCode.PARTIAL_PUBLISH),
+        (Transient, ExitCode.UNAVAILABLE),
     ],
 )
-def test_each_failure_has_its_exit_code(kind: type[RunError], code: int) -> None:
-    assert kind.exit_code == code
+def test_each_failure_has_its_exit_code(kind: type[RunError], code: ExitCode) -> None:
+    assert kind.exit_code is code
+    assert ExitCode.of(kind("stop")) is code
+
+
+def test_exit_codes_keep_their_numbers_and_name_their_outcomes() -> None:
+    assert [(code.value, code.outcome) for code in ExitCode] == [
+        (0, "ok"),
+        (1, "error"),
+        (2, "usage"),
+        (3, "not_ready"),
+        (4, "unavailable"),
+        (5, "invalid_data"),
+        (6, "partial_publish"),
+        (7, "partial_rejected"),
+    ]
+    assert ExitCode.of(KeyError("x")) is ExitCode.ERROR
 
 
 def test_invalid_data_is_a_value_error_and_a_contract_error_an_assertion() -> None:
