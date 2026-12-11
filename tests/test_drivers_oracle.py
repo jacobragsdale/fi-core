@@ -17,6 +17,7 @@ import pytest
 from fi_core.data import MaxLength, Precision, Row, Zone, check_values, conform
 from fi_core.data.source import Source, Transient
 from fi_core.data.table import DestColumn, Destination, TableSpec, Within
+from fi_core.drivers import _sql
 from fi_core.drivers.oracle import VARCHAR2_BYTES, OracleClient, OracleConfig, OracleDatabase, OracleTable, OracleWriter, binds_named, connect_to, open_database, transient
 from fi_core.errors import InvalidData, RunError
 
@@ -33,9 +34,13 @@ class Info:
     scale: int | None = None
 
 
-@dataclass(frozen=True)
+@dataclass
 class Lob:
     data: str
+    closed: bool = field(default=False, compare=False)
+
+    def close(self) -> None:
+        self.closed = True
 
 
 @dataclass
@@ -608,3 +613,63 @@ def test_a_varchar2_declared_in_bytes_is_checked_in_utf8_bytes() -> None:
 
 def test_describe_of_a_table_that_is_not_there_is_none() -> None:
     assert table(Server()).describe() is None
+
+
+def test_oracle_call_timeout_floor_write_login_and_blank_validation() -> None:
+    server = Server()
+    conn = connect_to(config(timeout_s=0.0001), log_in=server.connect)
+    assert conn.call_timeout == 1  # never 0 (which disables timeout in Oracle)
+
+    with pytest.raises(ValueError, match="must not be blank"):
+        config(dsn=" ")
+    with pytest.raises(ValueError, match="must not be blank"):
+        config(user=" ")
+    with pytest.raises(ValueError, match="password must not be empty"):
+        config(password="")
+    with pytest.raises(ValueError, match="overrides dsn without credentials"):
+        config(write={"dsn": "write.contoso.com/WH"}).write_login({})
+
+
+def test_oracle_described_strips_semicolon_and_fails_closed_on_beyond_whole() -> None:
+    server = Server(frames=[[]], description=[Info("ITEM_ID", oracledb.DB_TYPE_VARCHAR)])
+    found = database(server).fetch("SELECT item_id FROM items;\n", {})
+    assert found.column_names == ["item_id"]
+    assert server.statements()[1] == "SELECT * FROM (SELECT item_id FROM items) WHERE 1 = 0"
+
+    # When a float > 2^53 is returned and _described() fails, fail closed with InvalidData
+    failing_describe = Server(frames=[[pa.table({"ID": [2.0**60]})]], fails={"WHERE 1 = 0": error("ORA-00918: column ambiguously defined")})
+    with pytest.raises(InvalidData, match="could not be described"):
+        database(failing_describe).fetch("SELECT id FROM items", {})
+
+
+def test_oracle_closes_temp_clobs_resets_inputsizes_and_classifies_read_only_transient() -> None:
+    server = Server(frames=[[pa.table({"N": [1]})]])
+    long = tuple(f"P{index:05}" for index in range(VARCHAR2_BYTES // 8 + 1))
+    database(server).fetch("SELECT n FROM t WHERE p IN (SELECT id FROM JSON_TABLE(:portfolios, '$[*]' COLUMNS (id PATH '$')))", {"portfolios": long})
+    lob = server.log[0][1]["portfolios"]  # ty: ignore[not-subscriptable] -- fake log stores bind dict
+    assert isinstance(lob, Lob)
+    assert lob.closed
+
+    # Reset setinputsizes() on non-CLOB chunk after CLOB chunk across real WRITE_ROWS boundary
+    write_server = Server()
+    n = _sql.WRITE_ROWS + 1
+    rows = pa.table(
+        {
+            "day": [date(2026, 7, 2)] * n,
+            "security_id": [f"X{i}" for i in range(n)],
+            "price": pa.array([Decimal("1.0000")] * n, pa.decimal128(18, 4)),
+            "side": ["bid"] * n,
+            "stamped": pa.array([datetime(2026, 7, 2, 15, tzinfo=UTC)] * n, pa.timestamp("us", tz="UTC")),
+            "active": [True] * n,
+            "note": ["x" * (VARCHAR2_BYTES + 10)] + ["short"] * (n - 1),
+        }
+    )
+    assert table(write_server).insert(rows) == n
+    assert len(write_server.sizes) == 2
+    assert write_server.sizes[0][-1] is oracledb.DB_TYPE_CLOB
+    assert write_server.sizes[1] == ()
+
+    # Transient failure on SET TRANSACTION READ ONLY raises Transient
+    ro_fail = Server(fails={"SET TRANSACTION READ ONLY": oracledb.OperationalError("ORA-03113: end-of-file on communication channel")})
+    with pytest.raises(Transient, match="starting read-only transaction"), database(ro_fail).read_only():
+        pass

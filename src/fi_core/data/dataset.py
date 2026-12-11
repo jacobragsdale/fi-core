@@ -21,6 +21,7 @@ instance attribute its frame. Its `name`, left empty, is the attribute it is dec
 import hashlib
 import inspect
 import json
+import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
@@ -31,16 +32,54 @@ from typing import Any, Literal, Protocol, Self, cast, overload, override, runti
 import pandas as pd
 import pyarrow as pa
 
+from fi_core import _arrow
 from fi_core.data.graph import RESERVED, Column, Fill, fits, is_list, need_type
-from fi_core.data.row import OnInvalid, Row, arrow_schema, columns, conform, empty, frame
+from fi_core.data.row import OnInvalid, Row, arrow_schema, columns, conform, empty, empty_table, frame
 from fi_core.data.source import Bind
-from fi_core.errors import InvalidData, NotReady
+from fi_core.errors import InvalidData, NotReady, SchemaError
+
+__all__ = [
+    "Check",
+    "Cursor",
+    "Dataset",
+    "Empty",
+    "FetchContext",
+    "FetchFn",
+    "Http",
+    "HttpClient",
+    "HttpResponse",
+    "NextLink",
+    "Part",
+    "Provider",
+    "Query",
+    "TablePart",
+    "describe",
+    "is_fetch",
+    "sql_binds",
+]
 
 type Empty = Literal["not_ready", "error", "allow"]
 """What a load of no rows means: `not_ready`, the data has not landed (exit 3); `error`, a bug (exit 5); `allow`, fine."""
 type Check = Callable[[pd.DataFrame], None] | Callable[[pd.DataFrame, date], None]
 type Part = tuple[pd.DataFrame, pd.DataFrame]
 """Rows that passed, as the dataset's frame, and those dropped, as text with their `reason`."""
+type TablePart = tuple[pa.Table, pd.DataFrame]
+"""Rows that passed, as the dataset's canonical Arrow table, and those dropped, as text with their `reason`."""
+
+_HTTP_METHODS = frozenset({"GET", "POST"})
+_HTTP_ON_404 = frozenset({"error", "not_ready", "empty"})
+
+
+def _check_positive_int(value: int | None, field_name: str, where: str) -> None:
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value <= 0):
+        msg = f"{where}: {field_name} must be a positive int, got {value!r}"
+        raise ValueError(msg)
+
+
+def _check_positive_float(value: float | None, field_name: str, where: str) -> None:
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value <= 0):
+        msg = f"{where}: {field_name} must be a positive finite number, got {value!r}"
+        raise ValueError(msg)
 
 
 @dataclass(frozen=True)
@@ -74,6 +113,16 @@ class Http:
     max_pages: int = 1000
     on_404: Literal["error", "not_ready", "empty"] = "error"
     """What a 404 on the first page means: an error, data not landed, or no rows. On a later page it is an error."""
+
+    def __post_init__(self) -> None:
+        if self.method not in _HTTP_METHODS:
+            msg = f"Http method must be one of {sorted(_HTTP_METHODS)}, got {self.method!r}"
+            raise ValueError(msg)
+        if self.on_404 not in _HTTP_ON_404:
+            msg = f"Http on_404 must be one of {sorted(_HTTP_ON_404)}, got {self.on_404!r}"
+            raise ValueError(msg)
+        _check_positive_int(self.max_pages, "max_pages", f"Http({self.path!r})")
+        object.__setattr__(self, "params", dict(self.params))
 
 
 class HttpResponse(Protocol):
@@ -131,12 +180,13 @@ class Provider:
     max_rows: int | None = None
 
     def __post_init__(self) -> None:
-        if any(value is not None and value <= 0 for value in (self.batch_size, self.timeout, self.max_rows)):
-            msg = f"provider ({self.source}, {self.query}): batch_size, timeout and max_rows are positive where given"
-            raise ValueError(msg)
+        where = f"provider ({self.source}, {self.query})"
+        _check_positive_int(self.batch_size, "batch_size", where)
+        _check_positive_float(self.timeout, "timeout", where)
+        _check_positive_int(self.max_rows, "max_rows", where)
         targets = list(self.rename.values())
         if len(set(targets)) != len(targets):
-            msg = f"provider ({self.source}, {self.query}): rename maps more than one column to the same field: {dict(self.rename)}"
+            msg = f"{where}: rename maps more than one column to the same field: {dict(self.rename)}"
             raise ValueError(msg)
 
     def prepare(self, table: pa.Table, *, name: str) -> pa.Table:
@@ -145,7 +195,7 @@ class Provider:
             names = [self.rename.get(column, column) for column in table.column_names]
             if repeated := sorted({column for column in names if names.count(column) > 1}):
                 msg = f"{name}: after its provider's rename, more than one column is named {repeated}"
-                raise InvalidData(msg)
+                raise SchemaError(msg, reasons=(msg,))
             table = table.rename_columns(names)
         return self.transform(table) if self.transform is not None else table
 
@@ -169,6 +219,8 @@ class Dataset:
     """Named backends, chosen by the environment without changing consumers. Excludes `source` and `query`."""
     default_provider: str | None = None
     """None: the first declared."""
+    pinned: bool = False
+    """True when `.using(name)` pinned this dataset to a single provider; environment overrides do not displace it."""
     needs: Mapping[str, object] = field(default_factory=dict)
     """The values its query takes beyond the run's scope, by name and type: `str`, `int`, `float`, `date`,
     `datetime`, or `list[...]` of one, as `{"item_ids": list[str]}`. Filled with `.given(...)`."""
@@ -204,11 +256,12 @@ class Dataset:
             msg = f"dataset {self.name}: per={self.per!r} is not a field of {self.row.__name__}: name the column that holds each row's portfolio id"
             raise TypeError(msg)
         self._check_needs()
-        if any(value is not None and value <= 0 for value in (self.batch_size, self.timeout, self.max_rows)):
-            msg = f"dataset {self.name}: batch_size, timeout and max_rows are positive where given"
-            raise ValueError(msg)
-        if not 0 <= self.max_invalid <= 1:
-            msg = f"dataset {self.name}: max_invalid is a fraction of its rows, from 0 to 1, not {self.max_invalid}"
+        where = f"dataset {self.name}"
+        _check_positive_int(self.batch_size, "batch_size", where)
+        _check_positive_float(self.timeout, "timeout", where)
+        _check_positive_int(self.max_rows, "max_rows", where)
+        if isinstance(self.max_invalid, bool) or not isinstance(self.max_invalid, int | float) or not math.isfinite(self.max_invalid) or not 0 <= self.max_invalid <= 1:
+            msg = f"dataset {self.name}: max_invalid is a fraction of its rows, from 0 to 1, not {self.max_invalid!r}"
             raise ValueError(msg)
 
     def __set_name__(self, owner: type, name: str) -> None:
@@ -277,7 +330,7 @@ class Dataset:
 
     def using(self, name: str) -> Dataset:
         """This dataset pinned to one of its providers."""
-        return replace(self, providers={name: self.provider(name)}, default_provider=name)
+        return replace(self, providers={name: self.provider(name)}, default_provider=name, pinned=True)
 
     def given(self, **fills: Fill) -> Dataset:
         """This dataset with its needs filled: `SCORES.given(item_ids=positions["item_id"])`."""
@@ -285,14 +338,14 @@ class Dataset:
 
     def file(self, path: str | Path) -> Dataset:
         """The same dataset read from a file, for a what-if or a test."""
-        return replace(self, source="file", query=path, providers={}, default_provider=None)
+        return replace(self, source="file", query=path, providers={}, default_provider=None, pinned=False)
 
     def __getitem__(self, column: str) -> Column:
         """One of its columns, as the values that fill another dataset's list need: `positions["item_id"]`."""
         if column not in self.row.model_fields:
             msg = f"dataset {self.name} has no column {column!r}: its columns are {list(self.row.model_fields)}"
             raise KeyError(msg)
-        return Column(self.name, column, self.row.model_fields[column].annotation)
+        return Column(self.name, column, self.row.model_fields[column].annotation, _ref=self)
 
     def depends_on(self) -> tuple[str, ...]:
         """The names of the datasets its fills read, which load before it."""
@@ -348,41 +401,100 @@ class Dataset:
         for col in cast("list[dict[str, object]]", info["columns"]):
             fmt = col.get("format")
             agg = col.get("agg")
-            fmt_str = json.dumps(fmt, sort_keys=True) if fmt is not None else ""
-            agg_str = json.dumps(agg, sort_keys=True) if agg is not None else ""
-            desc = str(col.get("description") or "")
-            lines.append(f"| `{col['name']}` | `{col['type']}` | {col['nullable']} | `{fmt_str}` | `{agg_str}` | {desc} |")
+            fmt_cell = f"`{json.dumps(fmt, sort_keys=True)}`" if fmt is not None else ""
+            agg_cell = f"`{json.dumps(agg, sort_keys=True)}`" if agg is not None else ""
+            desc = str(col.get("description") or "").replace("|", r"\|").replace("\r\n", " ").replace("\n", " ")
+            lines.append(f"| `{col['name']}` | `{col['type']}` | {col['nullable']} | {fmt_cell} | {agg_cell} | {desc} |")
         return "\n".join(lines)
 
     def cache_key(self, provider: str | None, binds: Mapping[str, object], *, environment: str | None = None, query_hash: str | None = None) -> str:
         """A SHA-256 hex digest naming one load: environment, dataset name, provider, query hash, structural row schema
         and validation rules (excluding titles, descriptions and display markers), and sorted binds."""
-        fields = [[item.name, str(item.type), item.nullable] for item in self.arrow_schema()]
+        fields = [[item.name, str(item.type), item.nullable, col.zone, col.max_length] for item, col in zip(self.arrow_schema(), columns(self.row), strict=True)]
         rules = _strip_prose(self.row.model_json_schema(mode="validation"))
-        schema = {"arrow": fields, "rules": rules}
+        schema = {"arrow": fields, "rules": rules, "key": list(self.key), "on_invalid": self.on_invalid, "extra_columns": self.extra_columns}
         canonical = {name: _canonical(value, dataset=self.name, bind=name) for name, value in sorted(binds.items())}
         text = json.dumps([environment, self.name, provider, query_hash, schema, canonical], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(text.encode()).hexdigest()
 
+    def validate_table(self, data: pa.Table | pd.DataFrame) -> TablePart:
+        """One fetch's rows as a canonical Arrow table, held to the row: naive datetimes are wall times in their `Zone`."""
+        return conform(data, self.row, name=self.name, key=self.key, on_invalid=self.on_invalid, extra=self.extra_columns, naive="in_zone")
+
     def validate(self, data: pa.Table | pd.DataFrame) -> Part:
         """One fetch's rows, held to the row: naive datetimes are wall times in their `Zone`, as sources give them."""
-        table, dropped = conform(data, self.row, name=self.name, key=self.key, on_invalid=self.on_invalid, extra=self.extra_columns, naive="in_zone")
+        table, dropped = self.validate_table(data)
         return frame(table), dropped
+
+    def saved_table(self, data: pa.Table | pd.DataFrame) -> pa.Table:
+        """Rows a snapshot, layer or patch saved, as a canonical Arrow table: missing fields with defaults are filled."""
+        table, _ = conform(data, self.row, name=self.name, key=self.key, extra="ignore", missing="default", naive="in_zone")
+        return table
 
     def saved(self, data: pa.Table | pd.DataFrame) -> pd.DataFrame:
         """Rows a snapshot, layer or patch saved, before the row may have gained a field: a field with a default is
         filled, one the row dropped is ignored, and every row must pass."""
-        table, _ = conform(data, self.row, name=self.name, key=self.key, extra="ignore", missing="default", naive="in_zone")
-        return frame(table)
+        return frame(self.saved_table(data))
+
+    def check_table_rules(self, table: pa.Table, as_of_date: date | None = None) -> None:
+        """Enforce `empty_rule` and `check` on a finished or patched table (projecting to pandas only when `check` is set)."""
+        self._check_empty(table.num_rows, as_of_date)
+        if self.check is not None:
+            self._check_frame(frame(table), as_of_date)
+
+    def _check_empty(self, row_count: int, as_of_date: date | None) -> None:
+        if row_count == 0 and self.empty_rule != "allow":
+            when = f" for {as_of_date}" if as_of_date is not None else ""
+            if self.empty_rule == "not_ready":
+                msg = f"{self.name}: no rows{when}: has its data landed? Declare empty='allow' if none is acceptable"
+                raise NotReady(msg)
+            msg = f"{self.name}: no rows{when}, and it declares empty='error'"
+            raise InvalidData(msg)
+
+    def _check_frame(self, data: pd.DataFrame, as_of_date: date | None) -> None:
+        if self.check is None:
+            return
+        try:
+            _run_check(self.check, data, as_of_date, name=self.name)
+        except NotReady, InvalidData:
+            raise
+        except ValueError as error:
+            msg = f"{self.name}: its check failed: {error}"
+            raise InvalidData(msg) from error
+
+    def finish_table(self, parts: Sequence[TablePart], as_of_date: date | None = None) -> TablePart:
+        """Arrow-native `finish`: concatenates batch tables without pandas round-trip, checks cross-batch duplicate
+        keys in Arrow, enforces `max_invalid` and `empty_rule`, and projects to pandas only when `self.check` is set."""
+        tables = [part for part, _ in parts if part.num_rows]
+        whole = tables[0] if len(tables) == 1 else (pa.concat_tables(tables) if tables else empty_table(self.row))
+        drops = [dropped for _, dropped in parts if len(dropped)]
+        dropped = drops[0] if len(drops) == 1 else (pd.concat(drops, ignore_index=True) if drops else pd.DataFrame({"reason": pd.Series([], dtype="str")}))
+        if len(tables) > 1 and self.key:
+            shared = _duplicate_key_mask(whole, self.key)
+            if shared is not None:
+                dup_table = whole.filter(pa.array(shared))
+                examples = [{column: str(value) for column, value in record.items()} for record in dup_table.select(list(self.key)).slice(0, 3).to_pylist()]
+                reason = f"{', '.join(self.key)} returned by more than one batch"
+                dup_text = _table_as_text(dup_table, reason)
+                if self.on_invalid == "fail":
+                    msg = f"{self.name}: duplicate {self.key} across batches, e.g. {examples}: does the query filter on its batch's ids?"
+                    raise InvalidData(msg, failures=dup_text)
+                dropped = pd.concat([dropped, dup_text], ignore_index=True)
+                whole = whole.filter(pa.array(~shared))
+        if (rows := whole.num_rows + len(dropped)) and len(dropped) / rows > self.max_invalid:
+            msg = f"{self.name}: {len(dropped)} of {rows} rows fail validation, more than its max_invalid of {self.max_invalid:.2%}"
+            raise InvalidData(msg, failures=dropped)
+        self.check_table_rules(whole, as_of_date)
+        return whole, dropped
 
     def finish(self, parts: Sequence[Part], as_of_date: date | None = None) -> Part:
         """Every fetch of one load as one frame, held to the rules across fetches: a key two fetches share fails under
         `fail` and drops every row of it under `drop`; more than `max_invalid` dropped fails; no rows is as `empty`
         says; then `check`. Raises `InvalidData` or `NotReady`."""
         frames = [part for part, _ in parts if len(part)]
-        whole = pd.concat(frames, ignore_index=True) if frames else empty(self.row)
+        whole = frames[0] if len(frames) == 1 else (pd.concat(frames, ignore_index=True) if frames else empty(self.row))
         drops = [dropped for _, dropped in parts if len(dropped)]
-        dropped = pd.concat(drops, ignore_index=True) if drops else pd.DataFrame({"reason": pd.Series([], dtype="str")})
+        dropped = drops[0] if len(drops) == 1 else (pd.concat(drops, ignore_index=True) if drops else pd.DataFrame({"reason": pd.Series([], dtype="str")}))
         if len(frames) > 1 and self.key and (shared := whole.duplicated(list(self.key), keep=False)).any():
             examples = whole.loc[shared, list(self.key)].head(3).astype("str").to_dict("records")
             reason = f"{', '.join(self.key)} returned by more than one batch"
@@ -394,22 +506,30 @@ class Dataset:
         if (rows := len(whole) + len(dropped)) and len(dropped) / rows > self.max_invalid:
             msg = f"{self.name}: {len(dropped)} of {rows} rows fail validation, more than its max_invalid of {self.max_invalid:.2%}"
             raise InvalidData(msg, failures=dropped)
-        if rows == 0 and self.empty_rule != "allow":
-            when = f" for {as_of_date}" if as_of_date is not None else ""
-            if self.empty_rule == "not_ready":
-                msg = f"{self.name}: no rows{when}: has its data landed? Declare empty='allow' if none is acceptable"
-                raise NotReady(msg)
-            msg = f"{self.name}: no rows{when}, and it declares empty='error'"
-            raise InvalidData(msg)
-        if self.check is not None:
-            try:
-                _run_check(self.check, whole, as_of_date, name=self.name)
-            except NotReady:
-                raise
-            except ValueError as error:
-                msg = f"{self.name}: its check failed: {error}"
-                raise InvalidData(msg) from error
+        self._check_empty(len(whole), as_of_date)
+        self._check_frame(whole, as_of_date)
         return whole, dropped
+
+
+def _normalized_key_array(values: pa.Array) -> pa.Array:
+    if not pa.types.is_floating(values.type):
+        return values
+    zeros = pa.array([0.0] * len(values), pa.float64())
+    is_zero = cast("pa.Array", _arrow.fill_null(_arrow.equal(values, 0.0), value=False))
+    return cast("pa.Array", _arrow.if_else(is_zero, zeros, values))
+
+
+def _duplicate_key_mask(table: pa.Table, key: Sequence[str]) -> pd.Series | None:
+    """Return a boolean mask of rows with duplicated keys, or `None` when every key is unique (Arrow fast path)."""
+    normalized = {column: _normalized_key_array(table.column(column).combine_chunks()) for column in key}
+    if len(key) == 1:
+        if len(_arrow.unique(normalized[key[0]])) == table.num_rows:
+            return None
+    elif pa.table(normalized).group_by(list(key)).aggregate([]).num_rows == table.num_rows:
+        return None
+    key_frame = frame(pa.table(normalized))
+    shared = key_frame.duplicated(list(key), keep=False)
+    return shared if shared.any() else None
 
 
 def _run_check(check: Check, data: pd.DataFrame, as_of_date: date | None, *, name: str) -> None:
@@ -440,20 +560,48 @@ def _canonical(value: object, *, dataset: str, bind: str) -> object:
             raise TypeError(msg)
 
 
+def _safe_reason_target(column: str, existing: set[str], assigned: dict[str, pd.Series]) -> str:
+    if column != "reason":
+        return column
+    target = "_reason"
+    while target in existing or target in assigned:
+        target = f"_{target}"
+    return target
+
+
 def _as_text(rows: pd.DataFrame, reason: str) -> pd.DataFrame:
     """Typed rows as dropped rows are kept: each value as text, null as null, with their `reason`."""
-    text = {str(column): pd.Series([None if pd.isna(value) else str(value) for value in rows[column].tolist()], dtype="str") for column in rows.columns}
-    return pd.DataFrame({**text, "reason": pd.Series([reason] * len(rows), dtype="str")})
+    existing = {str(column) for column in rows.columns}
+    text: dict[str, pd.Series] = {}
+    for column in rows.columns:
+        target = _safe_reason_target(str(column), existing, text)
+        text[target] = pd.Series([None if pd.isna(value) else str(value) for value in rows[column].tolist()], dtype="str")
+    text["reason"] = pd.Series([reason] * len(rows), dtype="str")
+    return pd.DataFrame(text)
 
 
-_PROSE_KEYS: frozenset[str] = frozenset({"title", "description", "x-basis-format"})
+def _table_as_text(table: pa.Table, reason: str) -> pd.DataFrame:
+    """Arrow table rows as dropped rows are kept: each value as text, null as null, with their `reason`."""
+    existing = set(table.column_names)
+    text: dict[str, pd.Series] = {}
+    for column in table.column_names:
+        target = _safe_reason_target(column, existing, text)
+        text[target] = pd.Series([None if value is None else str(value) for value in table.column(column).to_pylist()], dtype="str")
+    text["reason"] = pd.Series([reason] * table.num_rows, dtype="str")
+    return pd.DataFrame(text)
 
 
-def _strip_prose(node: object) -> object:
+_PROSE_KEYS: frozenset[str] = frozenset({"title", "description", "x-basis-format", "x-basis-agg"})
+_SCHEMA_MAPS: frozenset[str] = frozenset({"properties", "$defs", "dependentSchemas", "patternProperties"})
+
+
+def _strip_prose(node: object, *, is_map: bool = False) -> object:
     if isinstance(node, dict):
-        return {key: _strip_prose(value) for key, value in node.items() if key not in _PROSE_KEYS}
+        if is_map:
+            return {key: _strip_prose(value, is_map=False) for key, value in node.items()}
+        return {key: _strip_prose(value, is_map=key in _SCHEMA_MAPS) for key, value in node.items() if key not in _PROSE_KEYS}
     if isinstance(node, list):
-        return [_strip_prose(item) for item in node]
+        return [_strip_prose(item, is_map=False) for item in node]
     return node
 
 

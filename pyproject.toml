@@ -1,6 +1,6 @@
 [project]
 name = "fi-core"
-version = "0.2.0"
+version = "0.3.0"
 description = "Shared data engine and runtime for trellis and job-framework: typed rows, datasets, loading, storage, files and logs"
 readme = "README.md"
 authors = [{ name = "Jacob Ragsdale", email = "jacobragsdale@pm.me" }]
@@ -119,6 +119,7 @@ type = "forbidden"
 source_modules = [
     "fi_core.errors",
     "fi_core.meta",
+    "fi_core.params",
     "fi_core.diff",
     "fi_core._arrow",
     "fi_core.data._records",
@@ -152,6 +153,7 @@ forbidden_modules = [
     "azure",
     "msal",
     "truststore",
+    "dotenv",
 ]
 
 [[tool.importlinter.contracts]]
@@ -181,6 +183,7 @@ forbidden_modules = [
     "azure",
     "msal",
     "truststore",
+    "dotenv",
 ]
 
 [tool.pytest.ini_options]

@@ -10,9 +10,12 @@ import re
 from dataclasses import KW_ONLY, dataclass
 from datetime import datetime
 from typing import Annotated, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import GetJsonSchemaHandler, StringConstraints
 from pydantic.json_schema import CoreSchema, JsonSchemaValue
+
+__all__ = ["Agg", "Aggregate", "Format", "FormatKind", "Id", "MaxLength", "Precision", "RunId", "Step", "UtcDatetime", "Zone"]
 
 type FormatKind = Literal["number", "money", "pct", "bps", "price", "price32"]
 type Step = Literal["32nd", "half", "quarter", "eighth"]
@@ -21,8 +24,9 @@ type Aggregate = Literal["sum", "mean", "weighted_mean", "min", "max"]
 _FORMAT_KINDS: frozenset[str] = frozenset({"number", "money", "pct", "bps", "price", "price32"})
 _STEPS: frozenset[str] = frozenset({"32nd", "half", "quarter", "eighth"})
 _AGGREGATES: frozenset[str] = frozenset({"sum", "mean", "weighted_mean", "min", "max"})
-_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+_CURRENCY_RE = re.compile(r"\A[A-Z]{3}\Z")
 _MAX_DECIMALS = 15
+_MAX_PRECISION = 38
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,28 +104,57 @@ class Agg:
             payload["weight"] = self.weight
         return payload
 
+    def __get_pydantic_json_schema__(self, core_schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        schema = handler(core_schema)
+        resolved = handler.resolve_ref_schema(schema)
+        resolved["x-basis-agg"] = self.to_wire()
+        return schema
 
-@dataclass(frozen=True)
+
+@dataclass(frozen=True, slots=True)
 class Precision:
     """A `Decimal` column's digits in all, and after the point, as SQL's `DECIMAL(precision, scale)`."""
 
     precision: int
     scale: int
 
+    def __post_init__(self) -> None:
+        if isinstance(self.precision, bool) or not isinstance(self.precision, int) or not 1 <= self.precision <= _MAX_PRECISION:
+            msg = f"Precision precision must be an int from 1 to {_MAX_PRECISION}, got {self.precision!r}"
+            raise ValueError(msg)
+        if isinstance(self.scale, bool) or not isinstance(self.scale, int) or not 0 <= self.scale <= self.precision:
+            msg = f"Precision scale must be an int from 0 to {self.precision}, got {self.scale!r}"
+            raise ValueError(msg)
 
-@dataclass(frozen=True)
+
+@dataclass(frozen=True, slots=True)
 class MaxLength:
     """The most characters a `str` column holds."""
 
     chars: int
 
+    def __post_init__(self) -> None:
+        if isinstance(self.chars, bool) or not isinstance(self.chars, int) or self.chars < 1:
+            msg = f"MaxLength chars must be a positive int, got {self.chars!r}"
+            raise ValueError(msg)
 
-@dataclass(frozen=True)
+
+@dataclass(frozen=True, slots=True)
 class Zone:
     """The IANA zone a `datetime` column's naive values are in, in its sources and destinations. In a frame a datetime
     is always UTC. Without one, a naive value is refused: the moment it names would be a guess."""
 
     name: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name or not self.name.strip():
+            msg = f"Zone name must be a non-empty IANA time zone, got {self.name!r}"
+            raise ValueError(msg)
+        try:
+            ZoneInfo(self.name)
+        except (ZoneInfoNotFoundError, ValueError) as error:
+            msg = f"{self.name!r} is not an IANA time zone, such as 'UTC' or 'America/New_York'"
+            raise ValueError(msg) from error
 
 
 UtcDatetime = Annotated[datetime, Zone("UTC")]

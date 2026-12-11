@@ -25,7 +25,37 @@ _ENTRA = {
 }
 """Each Entra mode's ODBC `Authentication`. `entra` walks a credential chain, which on an Azure VM or Citrix VDI tries
 IMDS before the Azure CLI; an explicit mode skips the chain."""
-_RESERVED = frozenset({"server", "address", "addr", "database", "uid", "pwd", "user", "password", "authentication", "trusted_connection", "encrypt", "trustservercertificate", "dsn", "filedsn"})
+_RESERVED = frozenset(
+    {
+        "server",
+        "address",
+        "addr",
+        "database",
+        "uid",
+        "pwd",
+        "user",
+        "password",
+        "authentication",
+        "trusted_connection",
+        "trustedconnection",
+        "integratedsecurity",
+        "encrypt",
+        "trustservercertificate",
+        "servercertificate",
+        "hostnameincertificate",
+        "failover_partner",
+        "failoverpartner",
+        "accesstoken",
+        "savefile",
+        "serverspn",
+        "networkaddress",
+        "datasource",
+        "initialcatalog",
+        "userid",
+        "dsn",
+        "filedsn",
+    }
+)
 """Option keys that would change the target, the credentials or TLS, or load them from elsewhere."""
 _OPTION_KEY = re.compile(r"^[A-Za-z0-9_]+$")
 _SERVER_KEYS = ("server", "address", "addr", "data source", "network address")

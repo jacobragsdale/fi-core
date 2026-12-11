@@ -14,6 +14,8 @@ import pandas as pd
 
 type Outcome = Literal["ok", "error", "usage", "not_ready", "unavailable", "invalid_data", "partial_publish", "partial_rejected"]
 
+__all__ = ["ContractError", "ExitCode", "InvalidData", "NotReady", "Outcome", "PartialPublishError", "RunError", "SchemaError", "Unavailable"]
+
 
 class ExitCode(IntEnum):
     OK = 0
@@ -40,7 +42,11 @@ class ExitCode(IntEnum):
     def of(cls, error: BaseException) -> ExitCode:
         """The code a run that raised `error` exits with: its own `exit_code`, else `ERROR`."""
         code = getattr(error, "exit_code", None)
-        return cls(code) if isinstance(code, int) else cls.ERROR
+        if isinstance(code, cls):
+            return code
+        if isinstance(code, int) and not isinstance(code, bool) and code in cls._value2member_map_:
+            return cls(code)
+        return cls.ERROR
 
 
 class RunError(Exception):

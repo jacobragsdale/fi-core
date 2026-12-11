@@ -4,6 +4,8 @@ writers."""
 import io
 import json
 import os
+import threading
+import time
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -18,8 +20,9 @@ from openpyxl import load_workbook
 
 from fi_core.data import Precision, Row, Zone, arrow_schema, conform
 from fi_core.data.dataset import Http
+from fi_core.data.table import Within
 from fi_core.errors import InvalidData, NotReady
-from fi_core.files import FileSource, read_file, write_file
+from fi_core.files import FileSource, ParquetDestination, ParquetTable, ParquetWriter, read_file, write_file
 from fi_core.storage import Root, held
 
 # Root
@@ -301,3 +304,127 @@ def test_excel_writes_each_instant_as_its_columns_wall_time(tmp_path: Path) -> N
         ["T1", datetime(2026, 7, 1, 9, 30), datetime(2026, 7, 1, 13, 30)],  # noqa: DTZ001 -- Excel keeps wall time only
     ]
     assert table.schema == arrow_schema(Trade)
+
+
+def test_root_edge_cases_and_cross_filesystem_move(tmp_path: Path) -> None:
+    local_fs = pafs.LocalFileSystem()
+    slash = Root(local_fs, "/", "/")
+    assert slash.path == "/"
+    assert slash.parent.path == "/"
+    assert (slash / "var").path == "/var"
+
+    win_root = Root(local_fs, "C:/", "C:/")
+    assert win_root.parent.path == "C:/"
+    assert (win_root / "data/").path == "C:/data"
+    assert Root(local_fs, "C:/a.txt", "C:/a.txt").parent.path == "C:/"
+
+    rel = Root(local_fs, "a.txt", "a.txt")
+    assert rel.parent.path == "."
+    assert rel.parent.location == "."
+
+    root = Root.at(tmp_path)
+    assert (root / "/sub/").path == (root / "sub").path
+
+    sub_root = Root(pafs.SubTreeFileSystem(tmp_path.as_posix(), local_fs), "a.txt", "sub/a.txt")
+    (root / "a.txt").write_bytes(b"x")
+    with pytest.raises(ValueError, match="different filesystems"):
+        (root / "a.txt").move_to(sub_root)
+
+
+def test_held_lock_wait_and_ownership_protection(tmp_path: Path) -> None:
+    lock = Root.at(tmp_path / "publish.lock")
+    entered = threading.Event()
+    released = threading.Event()
+
+    def first_holder() -> None:
+        with held(lock):
+            entered.set()
+            time.sleep(0.08)
+        released.set()
+
+    thread = threading.Thread(target=first_holder)
+    thread.start()
+    assert entered.wait(2)
+    with held(lock, wait_s=2.0):
+        assert released.is_set()
+    thread.join(2)
+    assert not lock.exists()
+
+    # Ownership check: if someone replaced the lock file externally, finally does not delete the new holder's lock
+    with held(lock):
+        lock.write_bytes(b"host other, pid 99999, since 2026-01-01, token other")
+    assert lock.exists()
+    assert b"token other" in lock.read_bytes()
+
+
+def test_file_source_safe_binds_utf8_bom_and_credential_kind_scope(tmp_path: Path) -> None:
+    (tmp_path / "bom.csv").write_bytes(b"\xef\xbb\xbfsecurity_id,quantity\n001,5\n")
+    (tmp_path / "bom.json").write_bytes(b'\xef\xbb\xbf[{"security_id": "001"}]')
+    (tmp_path / "bom.jsonl").write_bytes(b'\xef\xbb\xbf{"security_id": "001"}\n')
+    (tmp_path / "empty.csv").write_bytes(b"")
+    (tmp_path / "bad.json").write_text("{not json")
+    (tmp_path / "bad.jsonl").write_text("{not json\n")
+
+    source = FileSource(str(tmp_path))
+    assert source.fetch("bom.csv", {}).column_names == ["security_id", "quantity"]
+    assert source.fetch("bom.json", {}).to_pylist() == [{"security_id": "001"}]
+    assert source.fetch("bom.jsonl", {}).to_pylist() == [{"security_id": "001"}]
+    for broken in ("empty.csv", "bad.json", "bad.jsonl"):
+        with pytest.raises(InvalidData):
+            source.fetch(broken, {})
+
+    with pytest.raises(TypeError, match="is a list"):
+        source.fetch("{ids}/h.csv", {"ids": ("A", "B")})
+    with pytest.raises(LookupError, match=r"names \{missing\}"):
+        source.fetch("{missing}/h.csv", {})
+
+    (tmp_path / "2026-01-02T09-30-00+00-00.csv").write_text("a\n1\n")
+    assert source.fetch("{ts}.csv", {"ts": datetime(2026, 1, 2, 9, 30, tzinfo=UTC)}).num_rows == 1
+
+    # Non-ADLS file URLs must not get ?credential_kind=... appended
+    non_adls = FileSource(credential_kind="cli").locate((tmp_path / "bom.csv").as_uri())
+    assert non_adls.exists()
+
+
+def test_parquet_table_null_lock_naive_tz_alignment_zero_rows_and_traversal(tmp_path: Path) -> None:
+    class Event(Row):
+        event_id: str
+        at: Annotated[datetime, Zone("America/New_York")]
+        note: str | None = None
+
+    table = ParquetTable(Root.at(tmp_path) / "events.parquet", arrow_schema(Event), ("event_id",))
+    empty_rows = arrow_schema(Event).empty_table()
+    assert table.insert(empty_rows) == 0
+    assert table.upsert(empty_rows) == 0
+    assert table.insert_new(empty_rows) == 0
+    assert table.delete() == 0
+    assert not (tmp_path / "events.parquet").exists()
+
+    # Reordered columns align cleanly before cast
+    t1 = datetime(2026, 7, 1, 13, 30, tzinfo=UTC)
+    reordered = pa.table({"note": pa.array([None, "hi"], pa.string()), "at": pa.array([t1, t1], pa.timestamp("us", tz="UTC")), "event_id": pa.array(["E1", "E2"], pa.string())})
+    assert table.insert(reordered) == 2
+
+    # locked(note=None) matches nulls
+    null_rows = table.locked(note=None)
+    assert null_rows["event_id"].to_pylist() == ["E1"]
+
+    # Naive datetime refused against tz-aware timestamp
+    naive = datetime(2026, 7, 1, 9, 30)  # noqa: DTZ001 -- testing rejection of naive datetime
+    with pytest.raises(ValueError, match="naive"):
+        table.locked(at=naive)
+    with pytest.raises(ValueError, match="naive"):
+        table.delete(within=Within("at", naive, t1))
+
+    # Path traversal refused on ParquetWriter
+    writer = ParquetWriter(Root.at(tmp_path))
+    for bad in ("../evil", "sub/name", "sub\\name", "..", " "):
+        with pytest.raises(ValueError, match="path separators"):
+            writer.table(bad, Event)
+
+    # ParquetDestination holds table lock across writing() and cleans up .locks
+    dest = ParquetDestination(Root.at(tmp_path / "locked_dest"))
+    with dest.writing() as w:
+        w.table("events", Event, ("event_id",)).insert(reordered)
+        w.commit()
+    assert sorted(p.name for p in (tmp_path / "locked_dest").iterdir()) == ["events.parquet"]

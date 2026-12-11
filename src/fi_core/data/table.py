@@ -9,16 +9,20 @@ was published is one more table written through the same protocol. Nothing here 
 `check_table` runs before anything loads, so a table that has drifted from its row fails a run in seconds;
 `check_values` runs on the rows about to be written."""
 
+import math
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Literal, Protocol
+from typing import Literal, Protocol, assert_never
 
 import pyarrow as pa
 
 from fi_core import _arrow
 from fi_core.data.row import Column, Kind, Row, columns
+
+__all__ = ["DestColumn", "Destination", "Dialect", "Table", "TableSpec", "Within", "Writer", "check_table", "check_values", "quoted"]
 
 type Dialect = Literal["mssql", "oracle", "parquet"]
 
@@ -38,6 +42,8 @@ def quoted(name: str, dialect: Dialect) -> str:
             return f'"{name.upper()}"'
         case "parquet":
             return name
+        case _:
+            assert_never(dialect)
 
 
 @dataclass(frozen=True)
@@ -119,7 +125,7 @@ _TYPES: dict[Literal["mssql", "oracle"], dict[Kind, frozenset[str]]] = {
         "str": frozenset({"CHAR", "VARCHAR", "NCHAR", "NVARCHAR", "TEXT", "NTEXT"}),
         "bool": frozenset({"BIT"}),
         "date": frozenset({"DATE", "DATETIME2", "DATETIME", "SMALLDATETIME"}),
-        "datetime": frozenset({"DATETIME2", "DATETIME", "SMALLDATETIME"}),
+        "datetime": frozenset({"DATETIME2", "DATETIME", "SMALLDATETIME", "DATETIMEOFFSET"}),
     },
     "oracle": {
         "int": frozenset({"NUMBER"}),
@@ -137,6 +143,13 @@ _INTEGER_RANGES: dict[str, tuple[int, int]] = {"TINYINT": (0, 255), "SMALLINT": 
 _SECONDS_ONLY = frozenset({"DATETIME", "SMALLDATETIME", "DATE"})
 """Datetime types that keep no fraction of a second: SQL Server's `datetime` rounds to 1/300 s, `smalldatetime` to the
 minute, and Oracle's `DATE` to the second."""
+_FLOAT32_TYPES = frozenset({"REAL", "BINARY_FLOAT"})
+_FLOAT32_MAX = 3.4028235e38
+_DATE_RANGES: dict[str, tuple[date, date]] = {"SMALLDATETIME": (date(1900, 1, 1), date(2079, 6, 6)), "DATETIME": (date(1753, 1, 1), date(9999, 12, 31))}
+_DATETIME_RANGES: dict[str, tuple[datetime, datetime]] = {
+    "SMALLDATETIME": (datetime(1900, 1, 1, 0, 0, 0, tzinfo=UTC), datetime(2079, 6, 6, 23, 59, 59, tzinfo=UTC)),
+    "DATETIME": (datetime(1753, 1, 1, 0, 0, 0, tzinfo=UTC), datetime(9999, 12, 31, 23, 59, 59, 997000, tzinfo=UTC)),
+}
 
 
 def check_table(row: type[Row], spec: TableSpec) -> list[str]:
@@ -167,8 +180,9 @@ def _type_problem(dialect: Dialect, column: Column, found: DestColumn) -> str | 
     if found.type not in _TYPES[dialect][kind]:
         return f"a {found.type} column cannot hold a row's {kind} values exactly"
     match kind, found.type:
-        case "int", "DECIMAL" | "NUMERIC" | "NUMBER" if found.scale not in {None, 0} and found.precision is not None:
-            return f"{found.type}({found.precision},{found.scale}) has a scale, which an int column does not need: use a scale of 0"
+        case "int", "DECIMAL" | "NUMERIC" | "NUMBER" if found.scale not in {None, 0}:
+            precision = "*" if found.precision is None else str(found.precision)
+            return f"{found.type}({precision},{found.scale}) has a scale, which an int column does not need: use a scale of 0"
         case "float", "NUMBER" if found.precision is not None:
             return f"NUMBER({found.precision},{found.scale}) rounds a float: use BINARY_DOUBLE, or a Decimal column"
         case "decimal", _ if found.precision is not None and found.scale is not None and found.scale < column.arrow_type.scale:
@@ -199,27 +213,70 @@ def _value_problems(column: Column, found: DestColumn, values: pa.ChunkedArray) 
     kind: Kind = "str" if column.kind == "literal" else column.kind
     match kind:
         case "str" if found.length is not None:
-            text = _arrow.cast_to(values, pa.string())
-            longest = _number(_arrow.max_of(_arrow.byte_length(text) if found.unit == "bytes" else _arrow.utf8_length(text)))
-            if longest > found.length:
-                problems.append(f"values up to {longest} {found.unit}, and the column holds {found.length}")
+            problems.extend(_string_problems(found, values))
+        case "int" | "float" | "decimal":
+            problems.extend(_numeric_problems(kind, found, values))
+        case "date" if found.type in _DATE_RANGES:
+            problems.extend(_date_range_problems(found, values))
+        case "datetime":
+            problems.extend(_datetime_problems(found, values))
+        case _:
+            pass
+    return problems
+
+
+def _string_problems(found: DestColumn, values: pa.ChunkedArray) -> list[str]:
+    text = _arrow.cast_to(values, pa.string())
+    longest = _number(_arrow.max_of(_arrow.byte_length(text) if found.unit == "bytes" else _arrow.utf8_length(text)))
+    if found.length is not None and longest > found.length:
+        return [f"values up to {longest} {found.unit}, and the column holds {found.length}"]
+    return []
+
+
+def _numeric_problems(kind: Literal["int", "float", "decimal"], found: DestColumn, values: pa.ChunkedArray) -> list[str]:
+    match kind:
         case "int":
             low, high = _INTEGER_RANGES.get(found.type, (-(10 ** (found.precision or 38)) + 1, 10 ** (found.precision or 38) - 1))
             minimum, maximum = _arrow.min_of(values), _arrow.max_of(values)
             if _number(minimum) < low or _number(maximum) > high:
-                problems.append(f"values from {minimum} to {maximum}, beyond {found.type}'s {low} to {high}")
+                return [f"values from {minimum} to {maximum}, beyond {found.type}'s {low} to {high}"]
+        case "float" if found.type in _FLOAT32_TYPES:
+            largest = _arrow.max_of(_arrow.abs_of(values))
+            if isinstance(largest, int | float) and (not math.isfinite(float(largest)) or abs(float(largest)) > _FLOAT32_MAX):
+                return [f"values up to {largest}, beyond {found.type}'s 32-bit float range (±{_FLOAT32_MAX:g})"]
         case "decimal" if found.precision is not None:
             largest = _arrow.max_of(_arrow.abs_of(values))
-            limit = 10 ** (found.precision - (found.scale or 0))
+            limit = Decimal(10) ** (found.precision - (found.scale or 0))
             if _number(largest) >= limit:
-                problems.append(f"values up to {largest}, and {found.type}({found.precision},{found.scale}) holds less than {limit}")
-        case "datetime" if found.type in _SECONDS_ONLY:
-            if _arrow.any_true(_arrow.fill_null(_arrow.not_equal(_arrow.floor_second(values), values), value=False)):
-                problems.append(f"fractions of a second, which {found.type} does not keep")
-            if found.type == "SMALLDATETIME" and _arrow.any_true(_arrow.fill_null(_arrow.not_equal(_arrow.second(values), 0), value=False)):
-                problems.append("seconds, which SMALLDATETIME does not keep")
+                return [f"values up to {largest}, and {found.type}({found.precision},{found.scale}) holds less than {limit}"]
         case _:
             pass
+    return []
+
+
+def _date_range_problems(found: DestColumn, values: pa.ChunkedArray) -> list[str]:
+    low_d, high_d = _DATE_RANGES[found.type]
+    minimum, maximum = _arrow.min_of(values), _arrow.max_of(values)
+    if isinstance(minimum, date) and isinstance(maximum, date) and (minimum < low_d or maximum > high_d):
+        return [f"values from {minimum.isoformat()} to {maximum.isoformat()}, beyond {found.type}'s {low_d.isoformat()} to {high_d.isoformat()}"]
+    return []
+
+
+def _datetime_problems(found: DestColumn, values: pa.ChunkedArray) -> list[str]:
+    problems: list[str] = []
+    if found.type in _SECONDS_ONLY:
+        if _arrow.any_true(_arrow.fill_null(_arrow.not_equal(_arrow.floor_second(values), values), value=False)):
+            problems.append(f"fractions of a second, which {found.type} does not keep")
+        if found.type == "SMALLDATETIME" and _arrow.any_true(_arrow.fill_null(_arrow.not_equal(_arrow.second(values), 0), value=False)):
+            problems.append("seconds, which SMALLDATETIME does not keep")
+    if found.type in _DATETIME_RANGES:
+        low_dt, high_dt = _DATETIME_RANGES[found.type]
+        minimum, maximum = _arrow.min_of(values), _arrow.max_of(values)
+        if isinstance(minimum, datetime) and isinstance(maximum, datetime):
+            min_utc = minimum.astimezone(UTC) if minimum.tzinfo is not None else minimum.replace(tzinfo=UTC)
+            max_utc = maximum.astimezone(UTC) if maximum.tzinfo is not None else maximum.replace(tzinfo=UTC)
+            if min_utc < low_dt or max_utc > high_dt:
+                problems.append(f"values from {min_utc.isoformat()} to {max_utc.isoformat()}, beyond {found.type}'s {low_dt.isoformat()} to {high_dt.isoformat()}")
     return problems
 
 

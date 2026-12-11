@@ -6,13 +6,16 @@ import re
 from collections.abc import Generator
 from pathlib import Path
 
+import pandas as pd
 import pytest
+from pydantic import ValidationError
 
 from fi_core import logs
+from fi_core.data import Dataset, Provider, Row, ShadowRoute
 from fi_core.environments import SELECTORS, Environment, variables
 from fi_core.errors import ContractError, InvalidData, NotReady, RunError
-from fi_core.manifest import JobManifest, Manifest, repo_name, repo_root, scheduled, write_manifest
-from fi_core.meta import Asset, Meta, Owner, Schedule
+from fi_core.manifest import JobManifest, Manifest, repo_name, repo_root, scheduled, used_sources, write_manifest
+from fi_core.meta import Asset, Meta, Owner, Schedule, Sla
 from fi_core.testing import check_imports
 
 
@@ -43,6 +46,17 @@ def test_setup_reads_its_prefix_and_includes_fi_core_and_the_packages(monkeypatc
     assert "contoso_models" in logs.included()
     assert logging.getLogger("contoso_models").level == logging.DEBUG
     assert isinstance(logging.getLogger().handlers[0].formatter, logs.JsonFormatter)
+
+
+@pytest.mark.usefixtures("root_handlers")
+def test_setup_reads_explicit_environ_with_fi_log_fallback_without_touching_os_environ(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CONTOSO_LOG_LEVEL", "ERROR")
+    monkeypatch.setenv("FI_LOG_FORMAT", "json")
+
+    logs.setup(env_prefix="CONTOSO_LOG_", packages=("contoso_models",), environ={"FI_LOG_LEVEL": "DEBUG", "CONTOSO_LOG_FORMAT": "text"})
+
+    assert logging.getLogger("contoso_models").level == logging.DEBUG
+    assert isinstance(logging.getLogger().handlers[0].formatter, logs.TextFormatter)
 
 
 @pytest.mark.usefixtures("root_handlers")
@@ -201,10 +215,10 @@ def test_each_schedule_is_a_job_that_takes_its_own_settings_first() -> None:
 
     am, pm = scheduled(JOB, meta, args=lambda schedule: ("run", "prices", "--params", schedule.params))
 
-    assert (am.name, am.schedule, am.consumes, am.compute_profile, am.timeout_minutes) == ("prices_am", "0 6 * * 1-5", (), "large", 30)
+    assert (am.name, am.schedule, am.schedule_timezone, am.consumes, am.compute_profile, am.timeout_minutes) == ("prices_am", "0 6 * * 1-5", "America/New_York", (), "large", 30)
     assert am.sla is not None
     assert am.sla.deadline.hour == 6
-    assert (pm.name, pm.schedule, pm.consumes, pm.compute_profile, pm.sla) == ("prices_pm", None, ("contoso.trades",), "small", meta.sla)
+    assert (pm.name, pm.schedule, pm.schedule_timezone, pm.consumes, pm.compute_profile, pm.sla) == ("prices_pm", None, None, (Asset.declared("contoso.trades"),), "small", meta.sla)
     assert pm.args == ("run", "prices", "--params", "params/default.json")
 
 
@@ -234,3 +248,71 @@ def test_check_imports_names_the_chain_to_a_forbidden_module() -> None:
 
     with pytest.raises(ContractError, match=r"fi_core.data.loader -> fi_core.data.layers -> fi_core.storage"):
         check_imports("fi_core.data.loader", ["fi_core.storage"])
+
+
+def test_check_imports_handles_dotted_external_targets_and_refuses_ungraphable() -> None:
+    with pytest.raises(ContractError, match=r"fi_core\.http -> email\.utils"):
+        check_imports("fi_core.http", ["email.utils"])
+    with pytest.raises(ValueError, match="not a Python package"):
+        check_imports("fi_core.data.row", ["os.path"])
+    with pytest.raises(ValueError, match="did not index it"):
+        check_imports("fi_core.data.row", ["pyarrow._fs"])
+
+
+@pytest.mark.usefixtures("root_handlers")
+def test_logs_envelope_fallback_unbind_and_large_frame_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    logs.clear_bound()
+    logs.bind(level="spoof", time="spoof", message="spoof", run_id="r9")
+    entry = json.loads(logs.JsonFormatter().format(record("real msg", logger="spoof")))
+    assert (entry["level"], entry["logger"], entry["message"], entry["run_id"]) == ("info", "fi_core.test", "real msg", "r9")
+    assert entry["time"] != "spoof"
+    logs.unbind("level", "time", "message", "missing")
+    assert logs.bound() == {"run_id": "r9"}
+    logs.clear_bound()
+    assert logs.bound() == {}
+
+    big_df = pd.DataFrame({"a": range(25), "b": range(25)})
+    assert json.loads(logs.to_json({"df": big_df})) == {"df": "<DataFrame 25x2>"}
+
+    monkeypatch.setenv("CONTOSO_LOG_LEVEL", "  ")
+    monkeypatch.setenv("CONTOSO_LOG_FORMAT", "")
+    monkeypatch.setenv("FI_LOG_LEVEL", "debug")
+    monkeypatch.setenv("FI_LOG_FORMAT", "JSON")
+    logs.setup(env_prefix="CONTOSO_LOG_", packages=("contoso_models",))
+    assert logging.getLogger("contoso_models").level == logging.DEBUG
+    assert isinstance(logging.getLogger().handlers[0].formatter, logs.JsonFormatter)
+
+
+def test_manifest_validation_scheduled_fallbacks_and_used_sources() -> None:
+    with pytest.raises(ValidationError, match="unsupported manifest schema_version"):
+        Manifest(schema_version=2, framework="contoso", framework_version="1.0", repo="r", jobs=())
+    with pytest.raises(ValidationError, match="repeats job names"):
+        Manifest(framework="contoso", framework_version="1.0", repo="r", jobs=(JOB, JOB))
+    with pytest.raises(ValidationError, match="sets both schedule and consumes"):
+        JobManifest(name="j", framework="f", module="m", args=("run",), schedule="0 6 * * *", consumes=("contoso.prices",))  # ty: ignore[invalid-argument-type] -- validator coerces str
+
+    custom_job = JOB.model_copy(update={"date_arg": "--date", "timeout_minutes": 45, "sla": Sla.model_validate({"deadline": "08:00"})})
+    meta = Meta(
+        owner=OWNER,
+        runbook="Prices stop",
+        produces=("contoso.extra",),
+        schedule_timezone="Europe/London",
+        schedules=(Schedule(name="am", cron="0 6 * * 1-5", timezone="UTC"), Schedule(name="pm", cron="0 16 * * 1-5")),
+    )
+    am, pm = scheduled(custom_job, meta, args=lambda item: ("run", item.name))
+    assert (am.date_arg, am.timeout_minutes, am.sla, am.schedule_timezone) == ("--date", 45, custom_job.sla, "UTC")
+    assert pm.schedule_timezone == "Europe/London"
+    assert "contoso.extra" in am.blast_radius
+
+    with pytest.raises(ValidationError, match="at least 1 item"):
+        scheduled(JOB, meta, args=lambda _: ())
+
+    class Item(Row):
+        id: str
+
+    ds_multi = Dataset("items", Item, providers={"wh": Provider("warehouse", "SELECT 1"), "api": Provider("vendor_api", "/v1/items"), "local": Provider("file", "x.csv")})
+    assert used_sources({"items": ds_multi}) == ["vendor_api", "warehouse"]
+    shadow_env = Environment("dev", "e.toml", providers={"items": ShadowRoute("wh", "api")})
+    assert used_sources({"items": ds_multi}, shadow_env) == ["vendor_api", "warehouse"]
+    single_env = Environment("dev", "e.toml", providers={"items": "wh"})
+    assert used_sources({"items": ds_multi}, single_env) == ["warehouse"]

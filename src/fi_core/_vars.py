@@ -11,6 +11,8 @@ from collections.abc import Collection, Mapping
 
 VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
+__all__ = ["SAFE_NON_SECRET_KEYS", "SAFE_NON_SECRET_SUFFIXES", "SAFE_NON_SECRET_VARS", "SENSITIVE_INDICATORS", "VAR_PATTERN", "find_vars", "is_secret", "substitute"]
+
 SENSITIVE_INDICATORS: tuple[str, ...] = (
     "SECRET",
     "PASSWORD",
@@ -29,8 +31,15 @@ SENSITIVE_INDICATORS: tuple[str, ...] = (
     "COOKIE",
     "SESSION",
     "BEARER",
+    "SAS",
+    "SIG",
+    "PAT",
+    "JWT",
 )
 """Upper-case substrings that mark a variable name or key path as sensitive."""
+_TOKEN_INDICATORS: frozenset[str] = frozenset({"PAT"})
+"""Short indicators matched on whole identifier tokens so e.g. `PAT` does not shadow `_PATH`."""
+_TOKEN_SPLIT = re.compile(r"[^A-Z0-9]+")
 
 SAFE_NON_SECRET_VARS: frozenset[str] = frozenset(
     {
@@ -83,7 +92,8 @@ SAFE_NON_SECRET_KEYS: frozenset[str] = frozenset({"host", "port", "schema", "roo
 
 def _has_sensitive_indicator(text: str) -> bool:
     upper = text.upper()
-    return any(indicator in upper for indicator in SENSITIVE_INDICATORS)
+    tokens = set(_TOKEN_SPLIT.split(upper))
+    return any((indicator in tokens) if indicator in _TOKEN_INDICATORS else (indicator in upper) for indicator in SENSITIVE_INDICATORS)
 
 
 def is_secret(var_name: str, *, key_path: str = "", extra_plain: Collection[str] = ()) -> bool:
@@ -115,7 +125,8 @@ def find_vars(value: object, *, extra_plain: Collection[str] = ()) -> tuple[set[
         if isinstance(node, str):
             for match in VAR_PATTERN.finditer(node):
                 var_name = match.group(1)
-                target = secret_vars if is_secret(var_name, key_path=key_path, extra_plain=extra_plain) else env_vars
+                in_url_query = "?" in node[: match.start()]
+                target = secret_vars if in_url_query or is_secret(var_name, key_path=key_path, extra_plain=extra_plain) else env_vars
                 target.add(var_name)
         elif isinstance(node, Mapping):
             for key, item in node.items():

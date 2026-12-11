@@ -186,6 +186,8 @@ def target(connection_string: str) -> str:
 _TRANSIENT_STATES = frozenset({"HYT00", "HYT01", "HY008", "08S01", "08001", "08003", "08004", "08007", "40001", "40003"})
 """ODBC's SQLSTATEs for a timeout or cancelled call (HYT00, HYT01, HY008), a connection that failed, closed or dropped
 (08xxx), and a deadlock victim or a statement whose completion is unknown (40001, 40003)."""
+_TRANSIENT_NATIVE_ERRORS = frozenset({64, 233, 1205, 10053, 10054, 10060, 10928, 10929, 40197, 40501, 40540, 40613, 49918, 49919, 49920})
+"""SQL Server and Azure SQL native error numbers worth retrying (dropped pipe, deadlock, throttling, service busy)."""
 _TRANSIENT_PHRASES = (
     "timeout",
     "timed out",
@@ -201,13 +203,15 @@ _TRANSIENT_PHRASES = (
 
 
 def transient(error: BaseException) -> bool:
-    """Whether a failure is one a retry may get past: a timeout, a connection that failed or dropped, a deadlock."""
+    """Whether a failure is one a retry may get past: a timeout, a connection that failed or dropped, a deadlock, or Azure SQL throttling."""
     if isinstance(error, TimeoutError | ConnectionError):
         return True
     if not isinstance(error, mssql_python.Error) or isinstance(error, mssql_python.ConnectionStringParseError):
         return False
+    if error.native_error in _TRANSIENT_NATIVE_ERRORS:
+        return True
     if error.sqlstate is not None:
-        return error.sqlstate.upper() in _TRANSIENT_STATES or error.native_error == 1205  # noqa: PLR2004 -- chosen as the deadlock victim
+        return error.sqlstate.upper() in _TRANSIENT_STATES
     return any(phrase in str(error).lower() for phrase in _TRANSIENT_PHRASES)
 
 
@@ -241,9 +245,15 @@ class MssqlDatabase:
             if self.config.isolation == "none":  # Synapse's serverless pool: no transaction to begin or end
                 yield transaction
                 return
-            with closing(connection.cursor()) as cursor:
-                cursor.execute(f"SET TRANSACTION ISOLATION LEVEL {_LEVELS[self.config.isolation]}")
-                cursor.execute("BEGIN TRANSACTION")
+            try:
+                with closing(connection.cursor()) as cursor:
+                    cursor.execute(f"SET TRANSACTION ISOLATION LEVEL {_LEVELS[self.config.isolation]}")
+                    cursor.execute("BEGIN TRANSACTION")
+            except Exception as error:
+                if transient(error):
+                    msg = f"starting read-only transaction on SQL Server {self.target} failed: {error}"
+                    raise Transient(msg) from error
+                raise
             try:
                 yield transaction
             finally:
@@ -252,13 +262,14 @@ class MssqlDatabase:
     @contextmanager
     def writing(self) -> Generator[MssqlWriter]:
         login = self.write_config or self.config.write_login(self.environ)
+        write_target = target(login.connection_string.get_secret_value())
         with closing(self._open(login, access="write")) as connection:
             writer = MssqlWriter(connection, login.max_rows)
             try:
                 yield writer
             finally:
                 if not writer.committed:
-                    _sql.quietly("roll back an uncommitted write", connection.rollback, target=self.target)
+                    _sql.quietly("roll back an uncommitted write", connection.rollback, target=write_target)
 
     @property
     def target(self) -> str:
@@ -266,17 +277,18 @@ class MssqlDatabase:
 
     def _open(self, config: MssqlConfig, *, access: Literal["read", "write"]) -> Connection:
         start = time.perf_counter()
+        actual_target = target(config.connection_string.get_secret_value())
         try:
             connection = self.connect(config, autocommit=access == "read")
         except Exception as error:
             # The driver names neither the server nor the database, and reports a missing database as a failed login.
-            where = f"connecting to SQL Server {target(config.connection_string.get_secret_value())}"
+            where = f"connecting to SQL Server {actual_target}"
             if transient(error):
                 msg = f"{where} failed: {error}"
                 raise Transient(msg) from error
             error.add_note(f"while {where}")
             raise
-        log.info("connected", extra={"target": self.target, "access": access, "connect_ms": ms_since(start)})
+        log.info("connected", extra={"target": actual_target, "access": access, "connect_ms": ms_since(start)})
         return connection
 
 
@@ -421,24 +433,28 @@ class MssqlTable:
                 return 0  # no row matches none
             self._stage(_MATCH, _sql.distinct(matching))
             conditions.append(f"EXISTS (SELECT 1 FROM {_MATCH} AS m WHERE {' AND '.join(f't.{_q(name)} = m.{_q(name)}' for name in matching.column_names)})")
+            try:
+                where = f" WHERE {' AND '.join(conditions)}"
+                return _execute(self.connection, f"DELETE t FROM {self.name} AS t{where}", binds)
+            finally:
+                _sql.quietly(f"drop temporary table {_MATCH}", lambda: _execute(self.connection, f"DROP TABLE {_MATCH}"), table=self.name)
         where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
-        deleted = _execute(self.connection, f"DELETE t FROM {self.name} AS t{where}", binds)
-        if matching is not None:
-            _execute(self.connection, f"DROP TABLE {_MATCH}")
-        return deleted
+        return _execute(self.connection, f"DELETE t FROM {self.name} AS t{where}", binds)
 
     def upsert(self, rows: pa.Table) -> int:
         key = _sql.require_key(self.name, self.key, "upsert")
         if not len(rows):
             return 0
         self._stage(_STAGE, rows)
-        on = _matching(key)
-        values = [name for name in rows.column_names if name not in key]
-        updated = 0
-        if values:  # every column is the key: a row the table has is upserted already, and only the missing insert
-            updated = _execute(self.connection, f"UPDATE t SET {', '.join(f't.{_q(name)} = s.{_q(name)}' for name in values)} FROM {self.name} AS t INNER JOIN {_STAGE} AS s ON {on}")
-        inserted = self._insert_missing(rows.column_names, on)
-        _execute(self.connection, f"DROP TABLE {_STAGE}")
+        try:
+            on = _matching(key)
+            values = [name for name in rows.column_names if name not in key]
+            updated = 0
+            if values:  # every column is the key: a row the table has is upserted already, and only the missing insert
+                updated = _execute(self.connection, f"UPDATE t SET {', '.join(f't.{_q(name)} = s.{_q(name)}' for name in values)} FROM {self.name} AS t INNER JOIN {_STAGE} AS s ON {on}")
+            inserted = self._insert_missing(rows.column_names, on)
+        finally:
+            _sql.quietly(f"drop temporary table {_STAGE}", lambda: _execute(self.connection, f"DROP TABLE {_STAGE}"), table=self.name)
         if values:
             _sql.check_count(f"the upsert into {self.name}", len(rows), updated + inserted)
         return len(rows) if not values else updated + inserted
@@ -448,9 +464,10 @@ class MssqlTable:
         if not len(rows):
             return 0
         self._stage(_STAGE, rows)
-        inserted = self._insert_missing(rows.column_names, _matching(key))
-        _execute(self.connection, f"DROP TABLE {_STAGE}")
-        return inserted
+        try:
+            return self._insert_missing(rows.column_names, _matching(key))
+        finally:
+            _sql.quietly(f"drop temporary table {_STAGE}", lambda: _execute(self.connection, f"DROP TABLE {_STAGE}"), table=self.name)
 
     def insert(self, rows: pa.Table) -> int:
         if not len(rows):
@@ -460,23 +477,31 @@ class MssqlTable:
         return inserted
 
     def _insert(self, into: str, rows: pa.Table) -> int:
-        """Insert `rows`, typed as `self.row` declares, into `into`, and the rows its statements counted."""
-        found, values = _sql.for_binding(rows, self.row)
+        """Insert `rows`, typed as `self.row` declares, into `into`, slicing Arrow chunks before Python conversion."""
+        found = _sql.declared(self.row, rows.column_names)
         statement = f"INSERT INTO {into} ({', '.join(_q(column.name) for column in found)}) VALUES ({', '.join('?' * len(found))})"
         kinds = [_sql.kind_of(column) for column in found]
+        written = 0
         with closing(self.connection.cursor()) as cursor:
-            return sum(send(cursor, kinds, statement, part) for part in _sql.slices(values))
+            for chunk in _sql.arrow_slices(rows):
+                _, values = _sql.for_binding(chunk, self.row)
+                written += send(cursor, kinds, statement, values)
+        return written
 
     def _stage(self, stage: str, rows: pa.Table) -> None:
         """Stage `rows` in the `#temp` table `stage`, shaped from this table, and counted by the server: the stage is
         this session's alone, so its count is exactly the rows staged, as a batch's rowcount, which counts only the
         last of rows run one by one, is not."""
         _execute(self.connection, f"SELECT TOP 0 {', '.join(map(_q, rows.column_names))} INTO {stage} FROM {self.name}")
-        self._insert(stage, rows)
-        with closing(self.connection.cursor()) as cursor:
-            cursor.execute(f"SELECT COUNT_BIG(*) FROM {stage}")
-            counted = cursor.fetchone()
-        _sql.check_count(f"staging for {self.name}", len(rows), int(str(counted[0])) if isinstance(counted, Sequence) else 0)
+        try:
+            self._insert(stage, rows)
+            with closing(self.connection.cursor()) as cursor:
+                cursor.execute(f"SELECT COUNT_BIG(*) FROM {stage}")
+                counted = cursor.fetchone()
+            _sql.check_count(f"staging for {self.name}", len(rows), int(str(counted[0])) if isinstance(counted, Sequence) else 0)
+        except BaseException:
+            _sql.quietly(f"drop temporary table {stage}", lambda: _execute(self.connection, f"DROP TABLE {stage}"), table=self.name)
+            raise
 
     def _insert_missing(self, names: Sequence[str], on: str) -> int:
         listed = ", ".join(map(_q, names))

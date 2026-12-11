@@ -13,7 +13,7 @@ import pytest
 
 from fi_core.data import Precision, Row, conform, frame
 from fi_core.data.shadow import ShadowRoute, failed, reconcile
-from fi_core.diff import DIFF_COLUMNS, diff_frames
+from fi_core.diff import DIFF_COLUMNS, diff_frames, empty_diffs, format_line
 
 
 class Holding(Row):
@@ -93,6 +93,22 @@ def test_nulls_on_both_sides_are_equal_and_a_null_against_a_value_differs() -> N
     assert found.diffs[["before", "after"]].iloc[0].tolist() == ["null", '"B"']
 
 
+def test_null_to_value_on_decimal_and_str_serializes_before_as_json_null() -> None:
+    class NullableCols(Row):
+        item_id: str
+        price: Annotated[Decimal, Precision(10, 2)] | None
+        note: str | None
+
+    before = frame(conform(pa.table({"item_id": ["A"], "price": pa.array([None], pa.decimal128(10, 2)), "note": pa.array([None], pa.string())}), NullableCols, name="n")[0])
+    after = frame(conform(pa.table({"item_id": ["A"], "price": pa.array([Decimal("1.25")], pa.decimal128(10, 2)), "note": pa.array(["ok"], pa.string())}), NullableCols, name="n")[0])
+
+    found = diff_frames(before, after, key=("item_id",))
+
+    assert found.columns == {"price": 1, "note": 1}
+    by_col = {row["column"]: (row["before"], row["after"]) for row in found.diffs.to_dict("records")}
+    assert by_col == {"price": ("null", '"1.25"'), "note": ("null", '"ok"')}
+
+
 def test_categoricals_with_different_categories_compare_by_value() -> None:
     before = holdings()
     after = before.assign(grade=before["grade"].astype(str).replace("nan", None).astype("category"))
@@ -101,25 +117,53 @@ def test_categoricals_with_different_categories_compare_by_value() -> None:
 
 
 @pytest.mark.parametrize(
-    ("tolerance", "changed"),
-    [(0.0, {"weight": 1, "price": 1}), (1e-3, {}), ({"weight": 1e-3}, {"price": 1}), ({"price": 0.01}, {"weight": 1})],
-    ids=["exact", "everywhere", "weight-only", "price-only"],
+    ("atol", "changed"), [(0.0, {"weight": 1, "price": 1}), (1e-3, {}), ({"weight": 1e-3}, {"price": 1}), ({"price": 0.01}, {"weight": 1})], ids=["exact", "everywhere", "weight-only", "price-only"]
 )
-def test_floats_and_decimals_may_differ_by_a_tolerance(tolerance: float | dict[str, float], changed: dict[str, int]) -> None:
+def test_floats_and_decimals_may_differ_by_atol(atol: float | dict[str, float], changed: dict[str, int]) -> None:
     after = holdings(weight=[0.2500001, 0.5, 0.25], price=[Decimal("1.5001"), Decimal("2.5"), Decimal("3.5")])
 
-    assert diff_frames(holdings(), after, key=KEY, tolerance=tolerance).columns == changed
+    assert diff_frames(holdings(), after, key=KEY, atol=atol).columns == changed
 
 
-def test_a_tolerance_is_relative_for_large_values() -> None:
+def test_atol_and_rtol_are_independent_and_additive() -> None:
     before = holdings(weight=[1e9, 0.5, 0.25])
+    near = holdings(weight=[1e9 + 100, 0.5, 0.25])
+    far = holdings(weight=[1e9 + 10_000, 0.5, 0.25])
 
-    assert diff_frames(before, holdings(weight=[1e9 + 100, 0.5, 0.25]), key=KEY, tolerance=1e-6).same
-    assert not diff_frames(before, holdings(weight=[1e9 + 10_000, 0.5, 0.25]), key=KEY, tolerance=1e-6).same
+    assert not diff_frames(before, near, key=KEY, atol=1.0, rtol=0.0).same
+    assert diff_frames(before, near, key=KEY, rtol=1e-6).same
+    assert not diff_frames(before, far, key=KEY, rtol=1e-6).same
+    assert diff_frames(before, near, key=KEY, rtol={"weight": 1e-6}).same
 
 
-def test_a_tolerance_never_applies_to_ints() -> None:
-    assert diff_frames(holdings(), holdings(quantity=[11, 20, 30]), key=KEY, tolerance=5.0).columns == {"quantity": 1}
+def test_infinities_compare_equal_to_same_sign_and_differ_otherwise() -> None:
+    before = pd.DataFrame({"k": ["a", "b", "c"], "v": [float("inf"), float("inf"), float("inf")]})
+    after = pd.DataFrame({"k": ["a", "b", "c"], "v": [float("inf"), float("-inf"), 1.0]})
+
+    found = diff_frames(before, after, key=("k",), atol=1e-6, rtol=1e-6)
+
+    assert (found.matched, found.changed) == (1, 2)
+
+
+def test_tolerances_never_apply_to_ints() -> None:
+    assert diff_frames(holdings(), holdings(quantity=[11, 20, 30]), key=KEY, atol=5.0, rtol=1.0).columns == {"quantity": 1}
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"atol": True}, {"rtol": False}, {"atol": -0.1}, {"rtol": -1e-6}, {"atol": float("nan")}, {"rtol": float("inf")}, {"atol": {"weight": True}}, {"rtol": {"weight": -1.0}}],
+    ids=["atol-bool", "rtol-bool", "atol-neg", "rtol-neg", "atol-nan", "rtol-inf", "atol-map-bool", "rtol-map-neg"],
+)
+def test_invalid_atol_or_rtol_is_refused(kwargs: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="finite and >= 0"):
+        diff_frames(holdings(), holdings(), key=KEY, **kwargs)  # ty: ignore[invalid-argument-type] -- intentionally invalid values
+
+
+def test_nonzero_tolerance_without_key_is_refused() -> None:
+    with pytest.raises(ValueError, match="require a key"):
+        diff_frames(holdings(), holdings(), key=(), atol=1e-3)
+    with pytest.raises(ValueError, match="require a key"):
+        diff_frames(holdings(), holdings(), key=(), rtol={"weight": 1e-3})
 
 
 def test_a_repeated_key_is_refused() -> None:
@@ -132,6 +176,15 @@ def test_different_columns_are_refused() -> None:
         diff_frames(holdings(), holdings().drop(columns="grade"), key=KEY)
 
 
+def test_a_column_named_underscore_merge_does_not_collide() -> None:
+    before = pd.DataFrame({"k": ["a", "b"], "_merge": [1, 2]})
+    after = pd.DataFrame({"k": ["a", "c"], "_merge": [1, 3]})
+
+    found = diff_frames(before, after, key=("k",))
+
+    assert (found.matched, found.added, found.removed, found.changed) == (1, 1, 1, 0)
+
+
 def test_without_a_key_rows_are_a_multiset() -> None:
     before = holdings()
     after = pd.concat([before.iloc[1:], before.iloc[1:2]], ignore_index=True)
@@ -141,6 +194,47 @@ def test_without_a_key_rows_are_a_multiset() -> None:
     assert (found.matched, found.added, found.removed, found.changed) == (2, 1, 1, 0)
     assert sorted(found.diffs["kind"]) == ["added", "removed"]
     assert found.diffs["key"].isna().all()
+
+
+def test_without_a_key_null_decimals_and_nans_compare_cleanly() -> None:
+    class Mixed(Row):
+        price: Annotated[Decimal, Precision(10, 2)] | None
+        weight: float | None
+        grade: Literal["A", "B"] | None
+        day: date | None
+
+    before = frame(
+        conform(
+            pa.table(
+                {
+                    "price": pa.array([Decimal("1.50"), None], pa.decimal128(10, 2)),
+                    "weight": pa.array([1.0, None], pa.float64()),
+                    "grade": pa.array(["A", None], pa.string()),
+                    "day": pa.array([date(2026, 11, 5), None], pa.date32()),
+                }
+            ),
+            Mixed,
+            name="m",
+        )[0]
+    )
+    after = frame(
+        conform(
+            pa.table(
+                {
+                    "price": pa.array([None, Decimal("2.00")], pa.decimal128(10, 2)),
+                    "weight": pa.array([None, 2.0], pa.float64()),
+                    "grade": pa.array([None, "B"], pa.string()),
+                    "day": pa.array([None, date(2026, 11, 6)], pa.date32()),
+                }
+            ),
+            Mixed,
+            name="m",
+        )[0]
+    )
+
+    found = diff_frames(before, after, key=())
+
+    assert (found.matched, found.added, found.removed) == (1, 1, 1)
 
 
 def test_without_a_key_a_repeat_counts_each_copy() -> None:
@@ -193,6 +287,14 @@ def test_a_summary_without_a_key_shows_each_added_and_removed_row_whole() -> Non
     assert sorted(lines[1:]) == ['  added {"portfolio": "P3", "quantity": 30}', '  removed {"portfolio": "P2", "quantity": 20}']
 
 
+def test_format_line_and_empty_diffs_are_public() -> None:
+    blank = empty_diffs()
+    assert list(blank.columns) == list(DIFF_COLUMNS)
+    assert blank.empty
+    assert format_line({"key": None, "kind": "added", "column": None, "before": None, "after": '{"x": 1}'}) == 'added {"x": 1}'
+    assert format_line({"key": '{"id": "A"}', "kind": "changed", "column": "v", "before": "1", "after": "2"}) == 'changed {"id": "A"} v: 1 -> 2'
+
+
 def test_a_utc_timestamp_is_json_with_its_offset() -> None:
     class Stamp(Row):
         item_id: str
@@ -207,26 +309,38 @@ def test_a_utc_timestamp_is_json_with_its_offset() -> None:
 # shadow
 
 
-ROUTE = ShadowRoute("sql", "files", {"weight": 1e-3})
+ROUTE = ShadowRoute("sql", "files", atol={"weight": 1e-3})
 
 
-def test_a_route_keeps_a_mapping_tolerance_as_sorted_pairs_and_pickles() -> None:
-    route = ShadowRoute("sql", "files", {"weight": 1e-3, "price": 0.01})
+def test_a_route_keeps_mapping_tolerances_as_sorted_pairs_and_pickles() -> None:
+    route = ShadowRoute("sql", "files", atol={"weight": 1e-3, "price": 0.01}, rtol={"weight": 1e-5})
 
-    assert route.tolerance == (("price", 0.01), ("weight", 1e-3))
-    assert route.tolerances == {"price": 0.01, "weight": 1e-3}
+    assert route.atol == (("price", 0.01), ("weight", 1e-3))
+    assert route.atols == {"price": 0.01, "weight": 1e-3}
+    assert route.rtol == (("weight", 1e-5),)
+    assert route.rtols == {"weight": 1e-5}
     assert pickle.loads(pickle.dumps(route)) == route  # noqa: S301 -- our own bytes
-    assert ShadowRoute("sql", "files", 1).tolerance == 1.0
+    assert ShadowRoute("sql", "files", 1, 0.5).atol == 1.0
+    assert ShadowRoute("sql", "files", 1, 0.5).rtol == 0.5
 
 
 @pytest.mark.parametrize(
-    ("primary", "shadow", "tolerance"),
-    [("sql", "sql", 0.0), ("", "files", 0.0), ("sql", "files", -1.0), ("sql", "files", float("nan")), ("sql", "files", {"weight": float("inf")})],
-    ids=["same-provider", "unnamed", "negative", "nan", "infinite-column"],
+    ("primary", "shadow", "atol", "rtol"),
+    [
+        ("sql", "sql", 0.0, 0.0),
+        ("", "files", 0.0, 0.0),
+        ("sql", "files", -1.0, 0.0),
+        ("sql", "files", float("nan"), 0.0),
+        ("sql", "files", {"weight": float("inf")}, 0.0),
+        ("sql", "files", True, 0.0),
+        ("sql", "files", 0.0, False),
+        ("sql", "files", (("weight", 0.1), ("weight", 0.2)), 0.0),
+    ],
+    ids=["same-provider", "unnamed", "negative", "nan", "infinite-column", "bool-atol", "bool-rtol", "duplicate-pair"],
 )
-def test_a_route_is_refused_when_it_cannot_compare(primary: str, shadow: str, tolerance: float | dict[str, float]) -> None:
+def test_a_route_is_refused_when_it_cannot_compare(primary: str, shadow: str, atol: float | dict[str, float] | tuple[tuple[str, float], ...], rtol: float | dict[str, float]) -> None:
     with pytest.raises(ValueError, match="ShadowRoute"):
-        ShadowRoute(primary, shadow, tolerance)
+        ShadowRoute(primary, shadow, atol, rtol)
 
 
 def test_reconcile_reports_the_primary_as_before_and_the_shadow_as_after() -> None:
@@ -247,6 +361,19 @@ def test_reconcile_reports_the_primary_as_before_and_the_shadow_as_after() -> No
 
 def test_reconcile_of_equal_frames_is_ok() -> None:
     assert reconcile(holdings(), holdings(), dataset="holdings", route=ROUTE, key=KEY).ok
+
+
+def test_shadow_summary_without_key_formats_rows_instead_of_nan() -> None:
+    before = pd.DataFrame({"portfolio": ["P1", "P2"], "quantity": [10, 20]})
+    after = pd.DataFrame({"portfolio": ["P1", "P3"], "quantity": [10, 30]})
+
+    report = reconcile(before, after, dataset="holdings", route=ShadowRoute("sql", "files"), key=())
+    summary = report.summary()
+
+    assert "added nan" not in summary
+    assert "removed nan" not in summary
+    assert 'added {"portfolio": "P3", "quantity": 30}' in summary
+    assert 'removed {"portfolio": "P2", "quantity": 20}' in summary
 
 
 def test_failed_keeps_the_primarys_rows_and_says_why() -> None:

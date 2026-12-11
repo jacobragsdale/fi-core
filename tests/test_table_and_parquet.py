@@ -324,3 +324,53 @@ def test_a_column_name_is_quoted_as_its_dialect_holds_it(dialect: Literal["mssql
 def test_a_name_that_is_not_an_identifier_is_never_quoted(name: str) -> None:
     with pytest.raises(ValueError, match="not a column name"):
         quoted(name, "mssql")
+
+
+def test_check_table_catches_oracle_star_scale_for_int_and_allows_mssql_datetimeoffset() -> None:
+    oracle_int = TableSpec("oracle", "FI.POS", {"quantity": column("quantity", "NUMBER", precision=None, scale=2)})
+
+    class OnlyInt(Row):
+        quantity: int
+
+    assert check_table(OnlyInt, oracle_int) == ["quantity: NUMBER(*,2) has a scale, which an int column does not need: use a scale of 0"]
+    assert check_table(Reading, mssql(column("value", "FLOAT"), column("flag", "BIT"), column("at", "DATETIMEOFFSET"))) == []
+
+
+def test_check_values_enforces_decimal_scale_exceeding_precision_float32_and_mssql_date_ranges() -> None:
+    class SmallRate(Row):
+        rate: Annotated[Decimal, Precision(6, 6)]
+
+    # Oracle NUMBER(4, 6) holds |x| < 10**(4-6) = 0.01
+    rate_spec = TableSpec("oracle", "FI.RATES", {"rate": column("rate", "NUMBER", precision=4, scale=6)})
+    ok_rates = conform(pa.table({"rate": pa.array([Decimal("0.009999")], pa.decimal128(6, 6))}), SmallRate, name="r")[0]
+    too_big = conform(pa.table({"rate": pa.array([Decimal("0.010000")], pa.decimal128(6, 6))}), SmallRate, name="r")[0]
+    assert check_values(SmallRate, rate_spec, ok_rates) == []
+    assert check_values(SmallRate, rate_spec, too_big) == ["rate: values up to 0.010000, and NUMBER(4,6) holds less than 0.01"]
+
+    # 32-bit float range for REAL and BINARY_FLOAT
+    class Metric(Row):
+        val: float
+
+    huge_float = conform(pa.table({"val": [1e40]}), Metric, name="m")[0]
+    fit_float = conform(pa.table({"val": [1e30]}), Metric, name="m")[0]
+    assert check_values(Metric, mssql(column("val", "REAL")), fit_float) == []
+    assert "32-bit float range" in check_values(Metric, mssql(column("val", "REAL")), huge_float)[0]
+    assert "32-bit float range" in check_values(Metric, TableSpec("oracle", "FI.M", {"val": column("val", "BINARY_FLOAT")}), huge_float)[0]
+
+    # SMALLDATETIME and DATETIME range checks for both date and datetime columns
+    class Dated(Row):
+        day: date
+        at: datetime
+
+    out_small = conform(pa.table({"day": [date(1899, 12, 31)], "at": [datetime(2080, 1, 1, tzinfo=UTC)]}), Dated, name="d")[0]
+    out_dt = conform(pa.table({"day": [date(1752, 12, 31)], "at": [datetime(1752, 12, 31, tzinfo=UTC)]}), Dated, name="d")[0]
+    in_small = conform(pa.table({"day": [date(2026, 1, 2)], "at": [datetime(2026, 1, 2, 9, 30, tzinfo=UTC)]}), Dated, name="d")[0]
+
+    assert check_values(Dated, mssql(column("day", "SMALLDATETIME"), column("at", "SMALLDATETIME")), in_small) == []
+    small_probs = check_values(Dated, mssql(column("day", "SMALLDATETIME"), column("at", "SMALLDATETIME")), out_small)
+    assert len(small_probs) == 2
+    assert all("SMALLDATETIME" in p for p in small_probs)
+
+    dt_probs = check_values(Dated, mssql(column("day", "DATETIME"), column("at", "DATETIME")), out_dt)
+    assert len(dt_probs) == 2
+    assert all("DATETIME" in p for p in dt_probs)

@@ -15,6 +15,9 @@ def records_table(records: Sequence[dict[str, object]], *, what: str) -> pa.Tabl
     """Records as Arrow, with a column for every key any record has: null where a record omits it. A whole number beside
     decimals at the same path is a decimal; any other clash of types raises `InvalidData` naming the field."""
     names = dict.fromkeys(name for record in records for name in record)
+    if records and not names:
+        msg = f"{what}: {len(records)} records have no fields"
+        raise InvalidData(msg)
     return pa.table({name: _column([record.get(name) for record in records], name, what=what) for name in names})
 
 

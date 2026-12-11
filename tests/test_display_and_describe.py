@@ -1,5 +1,5 @@
 import json
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Literal
 
@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 from pydantic import Field
 
-from fi_core.data import Agg, Dataset, Format, MaxLength, Precision, Provider, Row, RowError, ShadowRoute, arrow_schema, columns, describe, schema_with_key, sql_binds
+from fi_core.data import Agg, Dataset, Format, MaxLength, Precision, Provider, Row, RowError, ShadowRoute, Zone, arrow_schema, columns, describe, schema_with_key, sql_binds
 from fi_core.data.shadow import reconcile
 
 
@@ -45,6 +45,8 @@ def test_display_metadata_stays_on_arrow_fast_path_and_stamps_schema() -> None:
 
     json_schema = Holding.model_json_schema()
     assert json_schema["properties"]["market_value"]["x-basis-format"] == {"currency": "USD", "decimals": 0, "kind": "money"}
+    assert json_schema["properties"]["market_value"]["x-basis-agg"] == {"how": "sum"}
+    assert json_schema["properties"]["oas"]["x-basis-agg"] == {"how": "weighted_mean", "weight": "market_value"}
 
     keyed = schema_with_key(schema, ("cusip",))
     assert keyed.metadata is not None
@@ -54,6 +56,8 @@ def test_display_metadata_stays_on_arrow_fast_path_and_stamps_schema() -> None:
 def test_format_and_agg_validation_rejects_bad_declarations() -> None:
     with pytest.raises(ValueError, match="ISO 4217"):
         Format("money")
+    with pytest.raises(ValueError, match="ISO 4217"):
+        Format("money", currency="USD\n")
     with pytest.raises(ValueError, match="money"):
         Format("number", currency="USD")
     with pytest.raises(ValueError, match="price32"):
@@ -108,7 +112,7 @@ def test_format_and_agg_validation_rejects_bad_declarations() -> None:
             dur: Annotated[float, Agg("weighted_mean", "label")]
 
 
-def test_cache_key_ignores_prose_and_display_markers_and_tracks_env_and_query() -> None:
+def test_cache_key_ignores_prose_and_display_markers_and_tracks_structural_settings() -> None:
     class RowV1(Row):
         id: str
         val: float = Field(ge=0.0, le=1.0)
@@ -120,18 +124,62 @@ def test_cache_key_ignores_prose_and_display_markers_and_tracks_env_and_query() 
 
     ds1 = Dataset("x", RowV1, source="db", query="SELECT 1")
     ds2 = Dataset("x", RowV2, source="db", query="SELECT 1")
-    assert ds1.cache_key(None, {"as_of_date": date(2026, 12, 10)}) == ds2.cache_key(None, {"as_of_date": date(2026, 12, 10)})
-    assert ds1.cache_key(None, {"as_of_date": date(2026, 12, 10)}, environment="qa") != ds1.cache_key(None, {"as_of_date": date(2026, 12, 10)}, environment="prod")
-    assert ds1.cache_key(None, {"as_of_date": date(2026, 12, 10)}, query_hash="a") != ds1.cache_key(None, {"as_of_date": date(2026, 12, 10)}, query_hash="b")
+    binds = {"as_of_date": date(2026, 12, 10)}
+    assert ds1.cache_key(None, binds) == ds2.cache_key(None, binds)
+    assert ds1.cache_key(None, binds, environment="qa") != ds1.cache_key(None, binds, environment="prod")
+    assert ds1.cache_key(None, binds, query_hash="a") != ds1.cache_key(None, binds, query_hash="b")
+
+    # Structural dataset fields affect cache_key
+    assert Dataset("x", RowV1, key=("id",), source="db", query="SELECT 1").cache_key(None, binds) != ds1.cache_key(None, binds)
+    assert Dataset("x", RowV1, on_invalid="drop", source="db", query="SELECT 1").cache_key(None, binds) != ds1.cache_key(None, binds)
+    assert Dataset("x", RowV1, extra_columns="forbid", source="db", query="SELECT 1").cache_key(None, binds) != ds1.cache_key(None, binds)
+
+    # Zone and MaxLength affect cache_key
+    class ZonedA(Row):
+        at: Annotated[datetime, Zone("UTC")]
+        code: Annotated[str, MaxLength(8)]
+
+    class ZonedB(Row):
+        at: Annotated[datetime, Zone("America/New_York")]
+        code: Annotated[str, MaxLength(8)]
+
+    class LongerCode(Row):
+        at: Annotated[datetime, Zone("UTC")]
+        code: Annotated[str, MaxLength(16)]
+
+    assert Dataset("z", ZonedA, source="db", query="q").cache_key(None, binds) != Dataset("z", ZonedB, source="db", query="q").cache_key(None, binds)
+    assert Dataset("z", ZonedA, source="db", query="q").cache_key(None, binds) != Dataset("z", LongerCode, source="db", query="q").cache_key(None, binds)
+
+    # Columns literally named `title` or `description` are preserved inside `properties` when stripping prose
+    class ProseNamedA(Row):
+        title: str = Field(min_length=1)
+        description: str = Field(min_length=1)
+
+    class ProseNamedB(Row):
+        title: str = Field(min_length=5)
+        description: str = Field(min_length=1)
+
+    assert Dataset("p", ProseNamedA, source="db", query="q").cache_key(None, binds) != Dataset("p", ProseNamedB, source="db", query="q").cache_key(None, binds)
 
 
-def test_describe_repr_sql_binds_and_shadow_summary() -> None:
+def test_describe_repr_markdown_sql_binds_and_shadow_summary() -> None:
+    class MarkdownRow(Row):
+        cusip: Annotated[str, MaxLength(9)]
+        """Pipe | and\nnewline in description."""
+        market_value: Annotated[float, Format("money", 0, currency="USD"), Agg("sum")]
+
     ds = Dataset("holdings", Holding, key=("cusip",), per="cusip", providers={"legacy": Provider("wh", "SELECT * FROM h WHERE dt = %(as_of_date)s"), "v2": Provider("api", "/v2/holdings")})
     info = describe(ds)
     assert info["name"] == "holdings"
     assert info["key"] == ["cusip"]
     assert "Dataset('holdings'" in repr(ds)
-    assert "### Dataset `holdings`" in ds._repr_markdown_()
+    md = ds._repr_markdown_()
+    assert "### Dataset `holdings`" in md
+    assert "``" not in md
+
+    md_escaped = Dataset("m", MarkdownRow, source="db", query="q")._repr_markdown_()
+    assert r"Pipe \| and newline in description." in md_escaped
+    assert "``" not in md_escaped
 
     sql = "-- %(ignored)s\nSELECT ':also_ignored' FROM t WHERE d = %(as_of_date)s AND id IN (:ids) /* :nope */"
     assert sql_binds(sql) == {"as_of_date", "ids"}

@@ -17,7 +17,8 @@ import pytest
 from pandas.testing import assert_frame_equal
 from pydantic import AfterValidator, Field, StringConstraints, field_validator
 
-from fi_core.data import Id, MaxLength, Precision, Row, RowError, RunId, Zone, arrow_schema, columns, conform, decimal, empty, frame, to_models
+from fi_core.data import Id, MaxLength, Precision, Row, RowError, RunId, Zone, arrow_schema, columns, conform, convert_column, decimal, empty, frame, to_models
+from fi_core.data._records import records_table
 from fi_core.errors import InvalidData, SchemaError
 
 
@@ -694,18 +695,233 @@ def test_a_column_may_be_named_columns_or_empty() -> None:
     ("annotation", "message"),
     [
         (Decimal, "names its precision and scale"),
-        (Annotated[datetime, Zone("Mars/Olympus")], "not an IANA time zone"),
         (list[int], "is not a column type"),
         (int | str, "one type, or one type"),
         (Annotated[int, MaxLength(3)], "does not apply to a int column"),
-        (Annotated[Decimal, Precision(39, 2)], "out of range"),
         (Literal[1, 2], "values are strings"),
     ],
-    ids=["decimal-without-precision", "bad-zone", "list", "union", "max-length-on-int", "precision-39", "int-literal"],
+    ids=["decimal-without-precision", "list", "union", "max-length-on-int", "int-literal"],
 )
 def test_a_row_declares_its_columns_fully(annotation: object, message: str) -> None:
     with pytest.raises(RowError, match=message):
         type("Bad", (Row,), {"__annotations__": {"value": annotation}})
+
+
+def test_schema_markers_validate_at_construction() -> None:
+    for bad in (
+        lambda: Precision(0, 0),
+        lambda: Precision(39, 2),
+        lambda: Precision(10, -1),
+        lambda: Precision(10, 11),
+        lambda: Precision(precision=True, scale=0),
+        lambda: Precision(precision=10, scale=False),
+        lambda: MaxLength(0),
+        lambda: MaxLength(-5),
+        lambda: MaxLength(chars=True),
+        lambda: Zone(""),
+        lambda: Zone("   "),
+        lambda: Zone("Mars/Olympus"),
+    ):
+        with pytest.raises(ValueError):  # noqa: PT011 -- each marker raises its own ValueError message
+            bad()
+
+
+def test_duplicate_markers_on_one_field_are_refused() -> None:
+    for annotation in (Annotated[str, MaxLength(5), MaxLength(10)], Annotated[Decimal, Precision(10, 2), Precision(18, 4)], Annotated[datetime, Zone("UTC"), Zone("America/New_York")]):
+        with pytest.raises(RowError, match="at most one"):
+            type("Dup", (Row,), {"__annotations__": {"value": annotation}})
+
+
+def test_idempotent_nullable_type_alias_unwraps_cleanly() -> None:
+    type MaybeInt = int | None
+
+    class WithAlias(Row):
+        x: MaybeInt | None
+
+    [col] = columns(WithAlias)
+    assert (col.kind, col.nullable) == ("int", True)
+
+
+def test_column_max_length_is_populated_from_max_len_and_string_constraints() -> None:
+    class StrLengths(Row):
+        item_id: Id
+        capped: Annotated[str, Field(max_length=12)]
+        explicit: Annotated[str, MaxLength(5)] = Field(max_length=4)
+        trimmed: Annotated[str, StringConstraints(strip_whitespace=True, max_length=5)]
+
+    by_name = {col.name: col for col in columns(StrLengths)}
+    assert by_name["item_id"].max_length == 64
+    assert by_name["capped"].max_length == 12
+    assert by_name["explicit"].max_length == 5
+    assert by_name["trimmed"].max_length == 5
+
+    # strip_whitespace runs before max_length check (no premature failure on surrounding spaces)
+    table, _ = conform(pa.table({"item_id": ["A"], "capped": ["ok"], "explicit": ["abcd"], "trimmed": ["  abc  "]}), StrLengths, name="s")
+    assert table["trimmed"].to_pylist() == ["abc"]
+
+
+def test_plain_iso_date_is_not_misclassified_as_timezone_aware() -> None:
+    with pytest.raises(InvalidData, match="has no offset"):
+        stamped(pa.array(["2026-11-05"]), Bare)
+    assert stamped(pa.array(["2026-11-05"]), Stamped, naive="in_zone") == [datetime(2026, 11, 5, 5, 0, tzinfo=UTC)]
+
+
+def test_all_null_literal_column_preserves_categories() -> None:
+    table, _ = conform(pa.table({"grade": pa.nulls(2)}), Graded, name="t")
+    series = frame(table)["grade"]
+    assert isinstance(series.dtype, pd.CategoricalDtype)
+    assert series.dtype.ordered is True
+    assert list(series.dtype.categories) == ["low", "mid", "high"]
+    assert series.isna().all()
+
+
+def test_uint64_above_int64_max_converts_to_decimal() -> None:
+    class BigDec(Row):
+        amount: Annotated[Decimal, Precision(20, 0)]
+
+    values = pa.array([2**63, 2**64 - 1], pa.uint64())
+    assert conform(pa.table({"amount": values}), BigDec, name="b")[0]["amount"].to_pylist() == [Decimal(2**63), Decimal(2**64 - 1)]
+
+
+def test_masked_and_mixed_invalid_conversions_report_every_bad_row() -> None:
+    kept, dropped = conform(pa.table({"item_id": ["A", "B", "C"], "score": ["1.5", "nan", "bad"]}), Item, name="items", key=("item_id",), on_invalid="drop")
+    assert kept.to_pylist() == [{"item_id": "A", "score": 1.5}]
+    assert dropped["item_id"].tolist() == ["B", "C"]
+
+    kept_dt, dropped_dt = conform(pa.table({"at": ["2026-11-05T09:30:00", "not-a-dateZ", "2026-11-05T09:30:00Z"]}), Bare, name="dt", on_invalid="drop")
+    assert kept_dt["at"].to_pylist() == [datetime(2026, 11, 5, 9, 30, tzinfo=UTC)]
+    assert len(dropped_dt) == 2
+
+
+def test_unicode_shorthand_patterns_fall_back_to_pydantic_for_python_semantics() -> None:
+    class UnicodeWord(Row):
+        word: Annotated[str, Field(pattern=r"^\w+$")]
+        literal_slash: Annotated[str, Field(pattern=r"^\\w$")]
+
+    by_name = {col.name: col for col in columns(UnicodeWord)}
+    assert by_name["word"].rules is True
+    assert by_name["literal_slash"].rules is False
+
+    kept, dropped = conform(pa.table({"word": ["café", "bad!"], "literal_slash": [r"\w", r"\w"]}), UnicodeWord, name="u", on_invalid="drop")
+    assert kept["word"].to_pylist() == ["café"]
+    assert len(dropped) == 1
+
+
+def test_after_validator_invariants_and_arrow_reconstruction_errors_fail_rows() -> None:
+    class Hardened(Row):
+        f: Annotated[float, AfterValidator(lambda v: float("nan") if v < 0 else v)]
+        at: Annotated[datetime, AfterValidator(lambda dt: dt.replace(tzinfo=None) if dt.year < 2020 else dt)]
+        s: Annotated[str, MaxLength(4), AfterValidator(lambda s: s + "xxxx" if s == "grow" else s)]
+        n: Annotated[int, AfterValidator(lambda n: 2**80 if n < 0 else n)]
+
+    good = {"f": [1.0, -1.0], "at": [datetime(2026, 1, 1, tzinfo=UTC), datetime(2019, 1, 1, tzinfo=UTC)], "s": ["ok", "grow"], "n": [5, -1]}
+    kept, dropped = conform(pa.table(good), Hardened, name="h", on_invalid="drop")
+    assert kept.num_rows == 1
+    assert len(dropped) == 1
+    reason = dropped["reason"][0]
+    assert "h.f at row 1:" in reason
+    assert "h.at at row 1:" in reason
+    assert "h.s at row 1:" in reason
+    assert "h.n at row 1:" in reason
+
+
+def test_of_and_to_models_accept_arrow_tables_and_run_after_validator_once() -> None:
+    calls: list[str] = []
+
+    def tag(value: str) -> str:
+        calls.append(value)
+        return value + "!"
+
+    class Tagged(Row):
+        code: Annotated[str, AfterValidator(tag)]
+
+    raw = pa.table({"code": ["a", "b"], "extra": [1, 2]})
+    projected = Tagged.of(raw)
+    assert isinstance(projected, pa.Table)
+    assert projected.column_names == ["code"]
+    assert projected["code"].to_pylist() == ["a!", "b!"]
+
+    calls.clear()
+    models = to_models(Tagged, raw)
+    assert calls == ["a", "b"]
+    assert [m.code for m in models] == ["a!", "b!"]
+    assert models == [Tagged(code="a"), Tagged(code="b")]
+
+
+def test_arrow_table_as_table_rejects_duplicates_and_trims_extra_columns() -> None:
+    dup = pa.Table.from_arrays([pa.array(["A"]), pa.array(["B"]), pa.array([1.0])], names=["item_id", "item_id", "score"])
+    with pytest.raises(SchemaError, match="columns repeated: item_id"):
+        conform(dup, Item, name="items")
+
+    wide = pa.table({"item_id": ["A"], "score": [1.0], "extra": ["drop-me"]})
+    table, _ = conform(wide, Item, name="items", extra="ignore")
+    assert table.column_names == ["item_id", "score"]
+
+
+def test_conform_guards_nonexistent_key_and_convert_column_guards_missing_column() -> None:
+    with pytest.raises(SchemaError, match="not fields of Item"):
+        conform(pa.table({"item_id": ["A"], "score": [1.0]}), Item, name="items", key=("missing",))
+    with pytest.raises(LookupError, match="has no column 'missing'"):
+        convert_column(Item, "missing", pa.array(["A"]), name="items")
+
+
+def test_reason_column_does_not_clobber_failure_reasons() -> None:
+    class WithReason(Row):
+        reason: str
+        score: float
+
+    kept, dropped = conform(pa.table({"reason": ["user_note"], "score": ["bad"]}), WithReason, name="w", on_invalid="drop")
+    assert kept.num_rows == 0
+    assert dropped["_reason"].tolist() == ["user_note"]
+    assert dropped["reason"][0].startswith("w.score at row 0:")
+
+
+def test_negative_zero_and_positive_zero_are_duplicate_float_keys() -> None:
+    class FloatKey(Row):
+        k: float
+        v: int
+
+    kept, dropped = conform(pa.table({"k": [-0.0, 0.0, 1.0], "v": [1, 2, 3]}), FloatKey, name="fk", key=("k",), on_invalid="drop")
+    assert kept["v"].to_pylist() == [3]
+    assert len(dropped) == 2
+
+
+def test_decimal_helper_rejects_bool_invalid_scale_and_handles_38_digit_precision() -> None:
+    with pytest.raises(ValueError, match="scale must be an int"):
+        decimal(pd.Series([1.0]), scale=True)
+    with pytest.raises(ValueError, match="scale must be an int"):
+        decimal(pd.Series([1.0]), -1)
+    with pytest.raises(ValueError, match="scale must be an int"):
+        decimal(pd.Series([1.0]), 39)
+    with pytest.raises(TypeError, match="is a bool"):
+        decimal(pd.Series([True, False]), 2)
+
+    big = Decimal("123456789012345678901234567890.125")
+    out = decimal(pd.Series([big]), 2)
+    assert out.tolist() == [Decimal("123456789012345678901234567890.12")]
+
+
+def test_nullable_int_and_bool_series_mapping_parity_for_empty_null_and_chunked() -> None:
+    class NullableOnly(Row):
+        oi: int | None
+        ob: bool | None
+
+    for table in (
+        pa.table({"oi": pa.chunked_array([[1, None], [3]], pa.int64()), "ob": pa.chunked_array([[True, None], [False]], pa.bool_())}),
+        pa.table({"oi": pa.array([], pa.int64()), "ob": pa.array([], pa.bool_())}),
+        pa.table({"oi": pa.array([None, None], pa.int64()), "ob": pa.array([None, None], pa.bool_())}),
+    ):
+        conformed, _ = conform(table, NullableOnly, name="n")
+        df = frame(conformed)
+        assert str(df["oi"].dtype) == "Int64"
+        assert str(df["ob"].dtype) == "boolean"
+        assert len(df) == conformed.num_rows
+
+
+def test_records_table_rejects_non_empty_list_of_empty_dicts() -> None:
+    assert records_table([], what="empty").num_rows == 0
+    with pytest.raises(InvalidData, match="2 records have no fields"):
+        records_table([{}, {}], what="empty_dicts")
 
 
 def test_a_field_validator_is_refused() -> None:
@@ -718,3 +934,23 @@ def test_a_field_validator_is_refused() -> None:
             @classmethod
             def _positive(cls, value: float) -> float:
                 return value
+
+
+def test_after_validator_cannot_truncate_int_drop_date_time_or_null_key() -> None:
+    class BadInt(Row):
+        n: Annotated[int, AfterValidator(lambda v: v + 0.5)]
+
+    with pytest.raises(InvalidData, match="not an int"):
+        conform(pa.table({"n": [1]}), BadInt, name="bi")
+
+    class BadDate(Row):
+        d: Annotated[date, AfterValidator(lambda _v: datetime(2026, 1, 15, 12, 30, tzinfo=UTC))]
+
+    with pytest.raises(InvalidData, match="not a date"):
+        conform(pa.table({"d": [date(2026, 1, 15)]}), BadDate, name="bd")
+
+    class NullKey(Row):
+        k: Annotated[str | None, AfterValidator(lambda _v: None)]
+
+    with pytest.raises(InvalidData, match="key may have no null"):
+        conform(pa.table({"k": ["A"]}), NullKey, name="nk", key=("k",))

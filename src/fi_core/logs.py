@@ -25,48 +25,107 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, override
+from typing import Annotated, Literal, override
 
 import numpy as np
 import pandas as pd
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import BeforeValidator, ConfigDict, TypeAdapter, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from fi_core.errors import ExitCode
 
-_PACKAGE = Path(__file__).parent
+_PACKAGE = Path(__file__).resolve().parent
 _STANDARD = {*vars(logging.makeLogRecord({})), "message", "asctime"}  # LogRecord's own attributes, not `extra` fields
 _bound: dict[str, object] = {}  # fields on every record this process logs, in every thread; see `bind`
 _fields: ContextVar[dict[str, object]] = ContextVar("fi_core_log_fields")  # fields of the current block, in this thread or task; see `fields`
 _included: list[str] = []  # packages whose loggers log at the configured level; see `include`
+_MAX_LOG_ROWS = 20
+_MAX_LOG_COLS = 10
+_MAX_LOG_ITEMS = 50
+_MAX_FALLBACK_CHARS = 1000
 
 
 type Format = Literal["json", "text"]
+
+__all__ = [
+    "BRIEF_IDS",
+    "Format",
+    "JsonFormatter",
+    "LogSettings",
+    "TextFormatter",
+    "bind",
+    "bound",
+    "brief",
+    "clear_bound",
+    "describe",
+    "failure",
+    "fields",
+    "include",
+    "included",
+    "ms_since",
+    "setup",
+    "timed",
+    "to_json",
+    "unbind",
+    "utc_now",
+]
+
+
+def _normalize_level(value: object) -> object:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned.upper() if cleaned else None
+    return value
+
+
+def _normalize_format(value: object) -> object:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned.lower() if cleaned else None
+    return value
 
 
 class LogSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="FI_LOG_", extra="forbid", frozen=True)
 
-    level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
-    format: Format | None = None
-    """None: `setup`'s default."""
+    level: Annotated[Literal["DEBUG", "INFO", "WARNING", "ERROR"] | None, BeforeValidator(_normalize_level)] = None
+    """None: falls back to `FI_LOG_LEVEL`, then `"INFO"`."""
+    format: Annotated[Format | None, BeforeValidator(_normalize_format)] = None
+    """None: falls back to `FI_LOG_FORMAT`, then `setup`'s default."""
 
 
-def setup(*, env_prefix: str = "FI_LOG_", packages: Sequence[str] = (), default_format: Format | None = None) -> None:
+def _read_settings(env_prefix: str, environ: Mapping[str, str] | None) -> LogSettings:
+    if environ is None:
+        return LogSettings(_env_prefix=env_prefix)
+    lowered = {k.lower(): v for k, v in environ.items()}
+    prefix = env_prefix.lower()
+    values: dict[str, object] = {}
+    if f"{prefix}level" in lowered:
+        values["level"] = lowered[f"{prefix}level"]
+    if f"{prefix}format" in lowered:
+        values["format"] = lowered[f"{prefix}format"]
+    return LogSettings.model_validate(values)
+
+
+def setup(*, env_prefix: str = "FI_LOG_", packages: Sequence[str] = (), default_format: Format | None = None, environ: Mapping[str, str] | None = None) -> None:
     """Configure this process: a framework's CLI calls it first, and each worker process as it starts. `fi_core`'s and
-    `packages`' loggers log at the configured level; libraries log only warnings and up. Without `<PREFIX>FORMAT`, the format is
-    `default_format`, or with none, text when stderr is a terminal and JSON when it is not (a pipe, a container). Bad
-    settings raise after configuring the defaults, so that the error is logged like any other."""
+    `packages`' loggers log at the configured level; libraries log only warnings and up. Without `<PREFIX>FORMAT`, falls
+    back to `FI_LOG_FORMAT`, else `default_format`, else text when stderr is a terminal and JSON otherwise. When
+    `environ` is given, settings are read from it instead of `os.environ`. Bad settings raise after configuring the
+    defaults, so that the error is logged like any other."""
     for package in ("fi_core", *packages):
         if package not in _included:
             _included.append(package)
     fallback: Format = default_format if default_format is not None else "text" if sys.stderr.isatty() else "json"
     try:
-        settings = LogSettings(_env_prefix=env_prefix)
+        settings = _read_settings(env_prefix, environ)
+        base = _read_settings("FI_LOG_", environ) if env_prefix != "FI_LOG_" and (settings.level is None or settings.format is None) else None
     except ValidationError:
         _configure("INFO", fallback)
         raise
-    _configure(settings.level, settings.format or fallback)
+    level = settings.level if settings.level is not None else (base.level if base is not None and base.level is not None else "INFO")
+    form = settings.format if settings.format is not None else (base.format if base is not None and base.format is not None else fallback)
+    _configure(level, form)
 
 
 def _configure(level: str, form: Format) -> None:
@@ -96,6 +155,17 @@ def bind(**fields: object) -> None:
     context variable, which a new thread does not inherit. A framework binds the same fields in each worker it starts."""
     # process-wide, as the CLI runs one job per process
     _bound.update(fields)
+
+
+def unbind(*keys: str) -> None:
+    """Remove `keys` from process-wide bound fields (ignoring keys that are not bound)."""
+    for key in keys:
+        _bound.pop(key, None)
+
+
+def clear_bound() -> None:
+    """Remove every process-wide bound field."""
+    _bound.clear()
 
 
 def bound() -> dict[str, object]:
@@ -146,11 +216,11 @@ class JsonFormatter(logging.Formatter):
     @override
     def format(self, record: logging.LogRecord) -> str:
         entry = {
+            **_extras(record),
             "time": datetime.fromtimestamp(record.created, UTC).isoformat(timespec="milliseconds"),
             "level": record.levelname.lower(),
             "logger": record.name,
             "message": record.getMessage(),
-            **_extras(record),
         }
         if isinstance(record.exc_info, tuple) and (error := record.exc_info[1]) is not None:
             entry |= describe(error)
@@ -220,13 +290,17 @@ def _text(value: object) -> str:
 def _fallback(value: object) -> object:
     match value:
         case pd.DataFrame():
-            return value.to_dict("records")
+            out: object = f"<DataFrame {len(value)}x{len(value.columns)}>" if len(value) > _MAX_LOG_ROWS or len(value.columns) > _MAX_LOG_COLS else value.to_dict("records")
         case pd.Series():
-            return value.to_dict()
-        case pd.Index() | np.ndarray() | np.generic():
-            return value.tolist()
+            out = f"<Series len={len(value)}>" if len(value) > _MAX_LOG_ITEMS else value.to_dict()
+        case pd.Index() | np.ndarray():
+            out = f"<{type(value).__name__} shape={value.shape}>" if value.size > _MAX_LOG_ITEMS else value.tolist()
+        case np.generic():
+            out = value.tolist()
         case _:
-            return str(value)
+            text = str(value)
+            out = text if len(text) <= _MAX_FALLBACK_CHARS else f"{text[:_MAX_FALLBACK_CHARS]}..."
+    return out
 
 
 def _cause(error: BaseException) -> BaseException | None:
@@ -239,7 +313,37 @@ def _headline(error: BaseException) -> str:
     return f"{name}: {error}"
 
 
+def _package_roots() -> list[Path]:
+    roots: list[Path] = [_PACKAGE]
+    for name in _included:
+        if name == "fi_core":
+            continue
+        module = sys.modules.get(name)
+        if module is None:
+            continue
+        module_file = getattr(module, "__file__", None)
+        if isinstance(module_file, str):
+            root = Path(module_file).resolve().parent
+            if root not in roots:
+                roots.append(root)
+        elif (paths := getattr(module, "__path__", None)) is not None:
+            for item in paths:
+                if isinstance(item, str) and (root := Path(item).resolve()) not in roots:
+                    roots.append(root)
+    return roots
+
+
 def _where(error: BaseException) -> str | None:
-    """The deepest frame of `error` in this package, as `fi_core/module.py:line in function`."""
-    ours = [frame for frame in traceback.extract_tb(error.__traceback__) if Path(frame.filename).is_relative_to(_PACKAGE)]
-    return f"{Path(ours[-1].filename).relative_to(_PACKAGE.parent)}:{ours[-1].lineno} in {ours[-1].name}" if ours else None
+    """The deepest frame of `error` in `fi_core` or an `included()` package, as `pkg/module.py:line in function`."""
+    roots = _package_roots()
+    matched: list[tuple[traceback.FrameSummary, Path]] = []
+    for frame in traceback.extract_tb(error.__traceback__):
+        frame_path = Path(frame.filename).resolve()
+        for root in roots:
+            if frame_path.is_relative_to(root):
+                matched.append((frame, root))
+                break
+    if not matched:
+        return None
+    last_frame, last_root = matched[-1]
+    return f"{Path(last_frame.filename).resolve().relative_to(last_root.parent)}:{last_frame.lineno} in {last_frame.name}"

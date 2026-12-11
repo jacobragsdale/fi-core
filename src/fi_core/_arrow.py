@@ -55,10 +55,6 @@ def and_(left: Values, right: Values) -> Values:
     return _values("and_", left, right)
 
 
-def or_(left: Values, right: Values) -> Values:
-    return _values("or_", left, right)
-
-
 def fill_null(values: Values, value: object) -> Values:
     return _values("fill_null", values, value)
 

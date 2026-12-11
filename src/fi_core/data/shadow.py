@@ -5,12 +5,42 @@ loader runs it, and a shadow's failure never fails the primary load; it is recor
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import date
 
 import pandas as pd
 
-from fi_core.diff import Tolerance, diff_frames
+from fi_core.diff import Tolerance, diff_frames, empty_diffs, format_line
+
+__all__ = ["ShadowReport", "ShadowRoute", "failed", "reconcile"]
+
+
+def _normalize_tolerance(raw: Tolerance | tuple[tuple[str, float], ...], *, label: str) -> float | tuple[tuple[str, float], ...]:
+    if isinstance(raw, int | float):
+        if isinstance(raw, bool) or not math.isfinite(raw) or raw < 0:
+            msg = f"ShadowRoute {label} is finite and >= 0, got {raw!r}"
+            raise ValueError(msg)
+        return float(raw)
+    items = list(raw.items()) if isinstance(raw, Mapping) else list(raw)
+    seen: set[str] = set()
+    normalized: list[tuple[str, float]] = []
+    for entry in items:
+        if not isinstance(entry, tuple) or len(entry) != 2:  # noqa: PLR2004 -- (column, value) pair
+            msg = f"ShadowRoute {label} pairs must be (column, number), got {entry!r}"
+            raise ValueError(msg)
+        column, value = entry
+        if not isinstance(column, str) or not column:
+            msg = f"ShadowRoute {label} column name must be a non-empty string, got {column!r}"
+            raise ValueError(msg)
+        if column in seen:
+            msg = f"ShadowRoute {label} repeats column {column!r}"
+            raise ValueError(msg)
+        if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value < 0:
+            msg = f"ShadowRoute {label} is finite and >= 0, got {raw!r}"
+            raise ValueError(msg)
+        seen.add(column)
+        normalized.append((column, float(value)))
+    return tuple(sorted(normalized))
 
 
 @dataclass(frozen=True)
@@ -19,26 +49,30 @@ class ShadowRoute:
     """The provider whose rows the load returns."""
     shadow: str
     """The candidate fetched beside it and compared."""
-    tolerance: float | tuple[tuple[str, float], ...] = 0.0
-    """For floats and decimals: one number for every column, or per column (a mapping is accepted and kept as pairs,
-    so a route pickles); an unlisted column must be equal."""
+    atol: float | tuple[tuple[str, float], ...] = 0.0
+    """Absolute tolerance for floats and decimals: one number for every column, or per column (a mapping is accepted
+    and kept as sorted pairs, so a route pickles); an unlisted column uses 0.0."""
+    rtol: float | tuple[tuple[str, float], ...] = 0.0
+    """Relative tolerance for floats and decimals: one number for every column, or per column."""
 
-    def __init__(self, primary: str, shadow: str, tolerance: Tolerance | tuple[tuple[str, float], ...] = 0.0) -> None:
+    def __init__(self, primary: str, shadow: str, atol: Tolerance | tuple[tuple[str, float], ...] = 0.0, rtol: Tolerance | tuple[tuple[str, float], ...] = 0.0) -> None:
         if not primary or not shadow or primary == shadow:
             msg = f"ShadowRoute needs two different provider names, not {primary!r} and {shadow!r}"
             raise ValueError(msg)
-        pairs = tuple(sorted(tolerance.items() if isinstance(tolerance, Mapping) else tolerance)) if not isinstance(tolerance, int | float) else None
-        values = [value for _, value in pairs] if pairs is not None else [tolerance]
-        if not all(isinstance(value, int | float) and math.isfinite(value) and value >= 0 for value in values):
-            msg = f"ShadowRoute tolerance is finite and >= 0, got {tolerance}"
-            raise ValueError(msg)
+        norm_atol = _normalize_tolerance(atol, label="atol")
+        norm_rtol = _normalize_tolerance(rtol, label="rtol")
         object.__setattr__(self, "primary", primary)
         object.__setattr__(self, "shadow", shadow)
-        object.__setattr__(self, "tolerance", pairs if pairs is not None else float(tolerance))  # ty: ignore[invalid-argument-type] -- a number, as checked above
+        object.__setattr__(self, "atol", norm_atol)
+        object.__setattr__(self, "rtol", norm_rtol)
 
     @property
-    def tolerances(self) -> Tolerance:
-        return dict(self.tolerance) if isinstance(self.tolerance, tuple) else self.tolerance
+    def atols(self) -> Tolerance:
+        return dict(self.atol) if isinstance(self.atol, tuple) else self.atol
+
+    @property
+    def rtols(self) -> Tolerance:
+        return dict(self.rtol) if isinstance(self.rtol, tuple) else self.rtol
 
 
 @dataclass(frozen=True)
@@ -74,19 +108,13 @@ class ShadowReport:
             f"{self.matched_rows} matched, {self.only_in_primary} only in {self.primary}, "
             f"{self.only_in_shadow} only in {self.shadow}, {self.value_diffs} value diffs"
         )
-        lines: list[str] = []
-        for row in self.diffs.head(sample).to_dict("records"):
-            kind, key = row["kind"], row["key"]
-            if kind == "changed":
-                lines.append(f"  changed {key} {row['column']}: {row['before']} -> {row['after']}")
-            else:
-                lines.append(f"  {kind} {key}")
+        lines = [f"  {format_line(row)}" for row in self.diffs.head(sample).to_dict("records")]
         more = [f"  and {len(self.diffs) - sample} more differences"] if len(self.diffs) > sample else []
         return "\n".join([head, *lines, *more])
 
 
 def reconcile(primary: pd.DataFrame, shadow: pd.DataFrame, *, dataset: str, route: ShadowRoute, key: tuple[str, ...], as_of_date: date | None = None) -> ShadowReport:
-    found = diff_frames(primary, shadow, key=key, tolerance=route.tolerances)
+    found = diff_frames(primary, shadow, key=key, atol=route.atols, rtol=route.rtols)
     return ShadowReport(
         dataset=dataset,
         primary=route.primary,
@@ -104,5 +132,17 @@ def reconcile(primary: pd.DataFrame, shadow: pd.DataFrame, *, dataset: str, rout
 
 def failed(primary: pd.DataFrame, *, dataset: str, route: ShadowRoute, error: BaseException, as_of_date: date | None = None) -> ShadowReport:
     """The report of a shadow that did not load: the primary's rows, and why."""
-    report = reconcile(primary.iloc[0:0], primary.iloc[0:0], dataset=dataset, route=route, key=(), as_of_date=as_of_date)
-    return replace(report, primary_rows=len(primary), only_in_primary=len(primary), error=f"{type(error).__name__}: {error}")
+    return ShadowReport(
+        dataset=dataset,
+        primary=route.primary,
+        shadow=route.shadow,
+        as_of_date=as_of_date,
+        primary_rows=len(primary),
+        shadow_rows=0,
+        matched_rows=0,
+        only_in_primary=len(primary),
+        only_in_shadow=0,
+        value_diffs=0,
+        diffs=empty_diffs(),
+        error=f"{type(error).__name__}: {error}",
+    )

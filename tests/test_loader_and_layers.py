@@ -1,10 +1,12 @@
 """The loader and its layers: datasets loaded as a graph, through fake sources, layers and a fake cache."""
 
+import contextvars
 import itertools
 import json
 import logging
 import pickle
 import socket
+import threading
 import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
@@ -13,19 +15,21 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Annotated, cast, override
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.fs as pafs
 import pytest
-from pydantic import Field
+from pydantic import AfterValidator, Field
 
-from fi_core.data import AS_OF, Dataset, Http, Provider, Row, ShadowReport, ShadowRoute, TooManyRowsError, Transient, compute
+from fi_core.data import AS_OF, Cursor, Dataset, Http, Provider, Row, ShadowReport, ShadowRoute, TooManyRowsError, Transient, arrow_schema, compute, scope
 from fi_core.data.dataset import FetchContext, Part
-from fi_core.data.graph import distinct
+from fi_core.data.graph import checked, distinct, field_type, fits
 from fi_core.data.layers import FolderLayer, Patched, Patches, SnapshotLayer, first_date
-from fi_core.data.loader import DatasetRead, Loaded, Loader, Policy, Reads, load_all
+from fi_core.data.loader import DatasetRead, Loaded, Loader, Policy, Reads, TaskGroup, load_all
 from fi_core.data.source import Bind, Columns, Source
 from fi_core.environments import Environment, open_loader
-from fi_core.errors import InvalidData, NotReady, Unavailable
+from fi_core.errors import InvalidData, NotReady, SchemaError, Unavailable
 from fi_core.files import FileSource
 from fi_core.storage import Root
 
@@ -318,7 +322,7 @@ def test_a_dataset_is_named_for_its_attribute_and_reads_as_its_frame() -> None:
         pytest.param(lambda: Dataset("d", Price, source="db", query="q", key=("sku",)), TypeError, r"key names \['sku'\]", id="key"),
         pytest.param(lambda: Dataset("d", Price, source="db", query="q", per="portfolio_id"), TypeError, "per='portfolio_id' is not a field", id="per"),
         pytest.param(lambda: Dataset("d", Price, source="db", query="q", needs={"ids": dict[str, str]}), TypeError, "a need is one of", id="need-type"),
-        pytest.param(lambda: Dataset("d", Price, source="db", query="q", needs={"as_of_date": date}), TypeError, "binds the run's scope gives", id="reserved-need"),
+        pytest.param(lambda: Dataset("d", Price, source="db", query="q", needs={"portfolios": list[str]}), TypeError, "binds the run's scope gives", id="reserved-need"),
         pytest.param(lambda: Dataset("d", Price, source="db", query="q", needs={"a": list[str], "b": list[str]}), TypeError, "two list needs", id="two-lists"),
         pytest.param(lambda: Dataset("d", Price, source="db", query="q", batch_on="portfolios"), TypeError, "needs per", id="batch-on-portfolios"),
         pytest.param(lambda: Dataset("d", Price, source="db", query="q", needs={"a": str}, batch_on="a"), TypeError, "not one of its list needs", id="batch-on-scalar"),
@@ -524,7 +528,7 @@ def test_a_shadow_is_compared_and_never_returned() -> None:
     assert report.diffs[["key", "column", "before", "after"]].to_dict("records")[0]["column"] == "price"
 
     reports.clear()
-    within = Loader({"a": vendor_a, "b": vendor_b}, providers={"prices": ShadowRoute("a", "b", tolerance={"price": 1.0})}, on_shadow=reports.append)
+    within = Loader({"a": vendor_a, "b": vendor_b}, providers={"prices": ShadowRoute("a", "b", atol={"price": 1.0})}, on_shadow=reports.append)
     loaded = run(within, dataset)
     assert reports[0].ok
     assert loaded.shadow["prices"].ok
@@ -809,3 +813,354 @@ def test_a_load_and_its_errors_pickle() -> None:
     assert invalid.failures is not None
     assert len(invalid.failures) == 2
     assert pickle.loads(pickle.dumps(Transient("throttled", retry_after_s=2.0))).retry_after_s == 2.0  # noqa: S301 -- our own bytes
+    assert again.tables["prices"].equals(loaded.tables["prices"])
+
+
+# Wave 0-2 regressions: graph, dataset, layers, loader
+
+
+def test_scope_bind_and_unnamed_datasets_in_class_body_work_in_graph() -> None:
+    class Data:
+        positions = Dataset("", Holding, key=("portfolio_id", "item_id"), source="db", query="holdings", per="portfolio_id")
+        priced = Dataset("", Price, key=("item_id",), source="db", query="prices", needs={"item_ids": list[str]}).given(item_ids=positions["item_id"])
+        stamp = Dataset("", Stamp, source="db", query="stamp", needs={"day": date, "count": int}).given(day=compute(lambda d: d, scope("interval_start")), count=compute(len, positions))
+
+    assert Data.priced.depends_on() == ("positions",)
+    assert Data.stamp.depends_on() == ("positions",)
+    start_day = date(2026, 11, 1)
+    loaded = load_all(
+        Loader({"db": database()}), {"positions": Data.positions, "priced": Data.priced, "stamp": Data.stamp}, {"as_of_date": AS_OF_DATE, "interval_start": start_day}, portfolios=("P1",)
+    )
+    assert loaded.frames["stamp"].to_dict("records") == [{"day": pd.Timestamp(start_day), "count": 2}]
+    assert sorted(loaded.frames["priced"]["item_id"].tolist()) == ["A", "B"]
+
+    # as_of_date is no longer reserved as a need (scope-agnostic)
+    ds_as_of_need = Dataset("d", Stamp, source="db", query="stamp", needs={"as_of_date": date})
+    assert "as_of_date" in ds_as_of_need.needs
+
+
+def test_graph_hardening_field_type_nan_fits_and_or() -> None:
+    type AliasStr = Annotated[str, Field(min_length=1)]
+    type MaybeAlias = AliasStr | None
+    assert field_type(MaybeAlias | None) is str
+    assert distinct([[1.0, np.float64("nan"), 2.0]]) == [1.0, 2.0]
+
+    with pytest.raises(TypeError, match="need x is"):
+        checked("x", float, float("nan"), dataset="d")
+    with pytest.raises(TypeError, match="need x is"):
+        checked("x", list[float], [float("inf")], dataset="d")
+    with pytest.raises(TypeError, match="must be a dataset column"):
+        fits(list[str], "not-a-fill")  # ty: ignore[invalid-argument-type] -- testing runtime guard
+    with pytest.raises(TypeError):
+        _ = HOLDINGS_SET["item_id"] | 123  # ty: ignore[unsupported-operator] -- testing NotImplemented
+    with pytest.raises(TypeError):
+        _ = (HOLDINGS_SET["item_id"] | PRICES_SET["item_id"]) | 123  # ty: ignore[unsupported-operator] -- testing NotImplemented
+
+
+def test_provider_dataset_and_http_reject_bool_nan_inf_and_invalid_options() -> None:
+    for bad in (
+        lambda: Provider("db", "q", batch_size=True),
+        lambda: Provider("db", "q", timeout=float("nan")),
+        lambda: Provider("db", "q", timeout=float("inf")),
+        lambda: Provider("db", "q", max_rows=True),
+        lambda: Dataset("d", Price, source="db", query="q", batch_size=True),
+        lambda: Dataset("d", Price, source="db", query="q", timeout=float("inf")),
+        lambda: Dataset("d", Price, source="db", query="q", max_invalid=True),
+        lambda: Dataset("d", Price, source="db", query="q", max_invalid=float("nan")),
+        lambda: Http("/v1/x", max_pages=0),
+        lambda: Http("/v1/x", max_pages=True),
+        lambda: Http("/v1/x", method="DELETE"),  # ty: ignore[invalid-argument-type] -- intentionally invalid
+        lambda: Http("/v1/x", on_404="ignore"),  # ty: ignore[invalid-argument-type] -- intentionally invalid
+    ):
+        with pytest.raises(ValueError):  # noqa: PT011 -- each declaration raises its own ValueError
+            bad()
+
+    raw_params = {"a": "1"}
+    req = Http("/v1/x", params=raw_params)
+    raw_params["a"] = "2"
+    assert req.params == {"a": "1"}
+
+
+def test_prepare_duplicate_rename_raises_schema_error_and_finish_checks_empty_and_preserves_invalid_data() -> None:
+    spec = Provider("db", "q", rename={"a": "price", "b": "item_id"})
+    with pytest.raises(SchemaError, match="more than one column is named"):
+        spec.prepare(pa.table({"a": [1.0], "price": [2.0], "b": ["X"]}), name="p")
+
+    # Dropping all rows triggers empty_rule when empty != 'allow'
+    drop_all = replace(PRICES_SET, on_invalid="drop", max_invalid=1.0, empty="error")
+    with pytest.raises(InvalidData, match="declares empty='error'"):
+        Loader({"db": returning({"item_id": ["A"], "price": [-5.0]})}).load(drop_all)
+
+    # Raising InvalidData inside check preserves .failures and .reasons
+    custom_failures = pd.DataFrame({"item_id": ["A"], "reason": ["bad"]})
+
+    def fail_with_details(_frame: pd.DataFrame) -> None:
+        msg = "custom check failure"
+        raise InvalidData(msg, failures=custom_failures, reasons=("r1",))
+
+    with pytest.raises(InvalidData, match="custom check failure") as caught:
+        Loader({"db": database()}).load(replace(PRICES_SET, check=fail_with_details))
+    assert caught.value.failures is custom_failures
+    assert caught.value.reasons == ("r1",)
+
+
+def test_arrow_native_load_arrow_and_loaded_tables() -> None:
+    loader = Loader({"db": database()}, clock=lambda: NOW)
+    table = loader.load_arrow(PRICES_SET, as_of_date=AS_OF_DATE)
+    assert isinstance(table, pa.Table)
+    assert table.schema.equals(arrow_schema(Price))
+    assert table.num_rows == 4
+
+    loaded = run(loader, PRICES_SET, HOLDINGS_SET, portfolios=("P1",))
+    assert set(loaded.tables) == {"prices", "holdings"}
+    assert loaded.tables["prices"].schema.equals(arrow_schema(Price))
+    assert loaded.tables["holdings"].schema.equals(arrow_schema(Holding))
+    assert loaded.tables["holdings"].num_rows == 2
+
+
+def test_non_local_folder_layer_reads_via_root_fs_without_fetch(tmp_path: Path) -> None:
+    (tmp_path / "prices.csv").write_text("item_id,price\nA,12.5\n", encoding="utf-8")
+    write_json(tmp_path / "fixture.json", {"as_of_date": "2026-11-30"})
+    sub_fs = pafs.SubTreeFileSystem(str(tmp_path), pafs.LocalFileSystem())
+    remote_root = Root(sub_fs, "", "abfs://fixtures@contoso.dfs.core.windows.net/data")
+    layer = FolderLayer(remote_root)
+
+    # Loader has NO file source at all; non-local FolderLayer reads directly via remote_root.fs
+    loaded = run(Loader({"db": database()}), PRICES_SET, layers=[layer])
+    assert loaded.frames["prices"].to_dict("records") == [{"item_id": "A", "price": 12.5}]
+    assert loaded.reads["prices"].layer == "folder:abfs://fixtures@contoso.dfs.core.windows.net/data"
+
+
+def test_snapshot_layer_coerces_int_per_column_and_load_all_distinguishes_empty_portfolios(tmp_path: Path) -> None:
+    class IntHolding(Row):
+        portfolio_id: int
+        item_id: str
+
+    ds = Dataset("int_holdings", IntHolding, key=("portfolio_id", "item_id"), source="db", query="h", per="portfolio_id")
+    snap = Root.at(tmp_path / "run-int")
+    (snap / "inputs").make_dir()
+    (snap / "inputs" / "int_holdings.parquet").write_arrow_table(pa.table({"portfolio_id": pa.array([101, 202, 303], pa.int64()), "item_id": ["A", "B", "C"]}))
+    write_json(tmp_path / "run-int" / "run.json", {"as_of_date": "2026-12-01"})
+    layer = SnapshotLayer(snap)
+
+    # Coerces string portfolio ids to int64 for Parquet predicate pushdown
+    loaded = load_all(Loader({"db": database()}), {"int_holdings": ds}, SCOPE, portfolios=("101", "303"), layers=[layer])
+    assert loaded.frames["int_holdings"]["portfolio_id"].tolist() == [101, 303]
+
+    # Explicit empty portfolios=() returns 0 rows instead of falling back to unfiltered None
+    empty_loaded = load_all(Loader({"db": database()}), {"int_holdings": ds}, SCOPE, portfolios=(), layers=[layer])
+    assert empty_loaded.frames["int_holdings"].empty
+
+    # portfolios=None leaves layer unfiltered
+    all_loaded = load_all(Loader({"db": database()}), {"int_holdings": ds}, SCOPE, portfolios=None, layers=[layer])
+    assert all_loaded.frames["int_holdings"]["portfolio_id"].tolist() == [101, 202, 303]
+
+
+def test_patches_delete_parquet_keyless_null_key_after_validator_and_post_patch_checks(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    def bump(value: str) -> str:
+        calls.append(value)
+        return value + "!"
+
+    class TaggedItem(Row):
+        code: Annotated[str, AfterValidator(str.upper)]
+        label: Annotated[str, AfterValidator(bump)]
+        price: float
+
+    # Keyless delete is refused
+    keyless = Dataset("items", TaggedItem, source="db", query="items")
+    keyless_dir = tmp_path / "keyless"
+    keyless_dir.mkdir()
+    (keyless_dir / "items.delete.csv").write_text("code\nA\n", encoding="utf-8")
+    with pytest.raises(InvalidData, match="has no key"):
+        Patches([Root.at(keyless_dir)]).apply(keyless, pd.DataFrame({"code": ["A"], "label": ["x!"], "price": [1.0]}))
+
+    # Null key in patch is refused
+    keyed = Dataset("items", TaggedItem, key=("code",), source="db", query="items")
+    null_dir = tmp_path / "null_key"
+    null_dir.mkdir()
+    (null_dir / "items.csv").write_text("code,price\n,2.0\n", encoding="utf-8")
+    with pytest.raises(InvalidData, match=r"null in key column|may not be"):
+        Patches([Root.at(null_dir)]).apply(keyed, pd.DataFrame({"code": ["A"], "label": ["x!"], "price": [1.0]}))
+
+    # Upsert + .delete.parquet with AfterValidator on key ("a" -> "A") and untouched AfterValidator column (no double-run!)
+    patch_dir = tmp_path / "ok_patch"
+    patch_dir.mkdir()
+    (patch_dir / "items.csv").write_text("code,price\na,99.0\n", encoding="utf-8")
+    (Root.at(patch_dir) / "items.delete.parquet").write_arrow_table(pa.table({"code": ["b"]}))
+    source = returning({"code": ["a", "b"], "label": ["x", "y"], "price": [1.0, 2.0]})
+    calls.clear()
+    loaded = load_all(Loader({"db": source}), {"items": keyed}, SCOPE, patches=Patches([Root.at(patch_dir)]))
+    assert loaded.frames["items"].to_dict("records") == [{"code": "A", "label": "x!", "price": 99.0}]
+    assert calls == ["x", "y"]  # AfterValidator ran ONCE on load, NEVER re-ran during patch!
+
+    # Post-patch empty_rule and check re-run
+    del_all = tmp_path / "del_all"
+    del_all.mkdir()
+    (Root.at(del_all) / "items.delete.parquet").write_arrow_table(pa.table({"code": ["a", "b"]}))
+    with pytest.raises(NotReady, match="no rows"):
+        load_all(Loader({"db": source}), {"items": keyed}, SCOPE, patches=Patches([Root.at(del_all)]))
+
+    def min_total(df: pd.DataFrame) -> None:
+        if df["price"].sum() < 50:
+            msg = "total too low"
+            raise ValueError(msg)
+
+    low_dir = tmp_path / "low_patch"
+    low_dir.mkdir()
+    (low_dir / "items.csv").write_text("code,price\na,1.0\n", encoding="utf-8")
+    checked_ds = replace(keyed, check=min_total)
+    with pytest.raises(InvalidData, match="total too low"):
+        load_all(Loader({"db": returning({"code": ["a"], "label": ["x"], "price": [60.0]})}), {"items": checked_ds}, SCOPE, patches=Patches([Root.at(low_dir)]))
+
+
+def test_shadow_failure_does_not_poison_sibling_primary_loads() -> None:
+    # Multi-batch shadow fails on batch 2; sibling primary dataset must still finish cleanly
+    ds_shadow = Dataset("priced", Price, key=("item_id",), providers={"a": Provider("a", "prices"), "b": Provider("b", "prices")}, needs={"item_ids": list[str]}, batch_size=1)
+    ds_sibling = Dataset("sibling", Price, key=("item_id",), source="a", query="prices")
+    slow_ok = FakeSource(lambda q, b: (time.sleep(0.05), answers(q, b))[1])
+    broken_shadow = Flaky(answers, failures=[RuntimeError("shadow boom"), RuntimeError("shadow boom")])
+
+    loader = Loader({"a": slow_ok, "b": broken_shadow}, providers={"priced": ShadowRoute("a", "b")})
+    loaded = load_all(loader, {"priced": ds_shadow.given(item_ids=compute(lambda: ["A", "B"])), "sibling": ds_sibling}, SCOPE)
+    assert sorted(loaded.frames["priced"]["item_id"].tolist()) == ["A", "B"]
+    assert len(loaded.frames["sibling"]) == 4
+    assert loaded.shadow["priced"].error is not None
+
+
+def test_pinned_and_single_source_datasets_bypass_environment_provider_overrides(tmp_path: Path) -> None:
+    dataset, vendor_a, vendor_b = two_vendors()
+    loader = Loader({"a": vendor_a, "b": vendor_b, "file": FileSource()}, providers={"prices": "a"})
+    assert loader.resolve_with_reason(dataset.using("b"))[0] == "b"
+    assert loader.load(dataset.using("b"))["price"].tolist() == [10.0, 21.0]
+
+    csv_path = tmp_path / "prices.csv"
+    csv_path.write_text("item_id,price\nZ,7.5\n", encoding="utf-8")
+    assert loader.load(dataset.file(csv_path))["price"].tolist() == [7.5]
+
+
+def test_task_group_preserves_body_exception_propagates_contextvars_and_exits_on_deadline_with_errors() -> None:
+    tag: contextvars.ContextVar[str] = contextvars.ContextVar("tag", default="unset")
+    tag.set("run-42")
+    seen: list[str] = []
+    with TaskGroup() as group:
+        group.submit(lambda: seen.append(tag.get()))
+    assert seen == ["run-42"]
+
+    # Body exception is NOT masked by worker errors
+    def raise_in_body() -> None:
+        with TaskGroup() as body_group:
+            body_group.submit(lambda: (_ for _ in ()).throw(RuntimeError("worker_boom")))
+            msg = "body_boom"
+            raise KeyError(msg)
+
+    with pytest.raises(KeyError, match="body_boom"):
+        raise_in_body()
+
+    # Deadline with both an error and a stalled task does not hang and raises the worker error (with deadline_s=None too)
+    release = threading.Event()
+    start = time.monotonic()
+
+    def run_deadline_with_error() -> None:
+        with TaskGroup(end=start + 0.1) as dl_group:
+            dl_group.submit(lambda: (_ for _ in ()).throw(RuntimeError("fast_error")))
+            dl_group.submit(lambda: release.wait(5.0))
+
+    with pytest.raises(RuntimeError, match="fast_error"):
+        run_deadline_with_error()
+    elapsed = time.monotonic() - start
+    release.set()
+    assert elapsed < 1.0
+
+
+def test_loader_load_and_compare_activate_deadline_s_automatically() -> None:
+    flaky = Flaky(answers, failures=[Transient("reset")])
+    loader = Loader({"db": flaky}, policies={"db": Policy(retries=1)}, wait=lambda _a: 60.0, deadline_s=1.0)
+    with pytest.raises(Unavailable, match="deadline of 1 seconds"):
+        loader.load(PRICES_SET)
+
+    dataset, _, _ = two_vendors()
+    compare_loader = Loader({"a": Flaky(answers, failures=[Transient("reset")]), "b": database()}, policies={"a": Policy(retries=1)}, wait=lambda _a: 60.0, deadline_s=1.0)
+    with pytest.raises(Unavailable, match="deadline of 1 seconds"):
+        compare_loader.compare(dataset, ShadowRoute("a", "b"))
+
+
+def test_query_hash_handles_binary_parquet_and_tracks_provider_metadata(tmp_path: Path) -> None:
+    parquet_path = tmp_path / "prices.parquet"
+    (Root.at(tmp_path) / "prices.parquet").write_arrow_table(pa.table({"item_id": ["A"], "price": [1.0]}))
+    cache = DictCache()
+    ds = Dataset("prices", Price, source="file", query=parquet_path, cacheable=True)
+    loader = Loader({"file": FileSource()}, cache=cache)
+    assert loader.load(ds)["item_id"].tolist() == ["A"]
+    assert len(cache.frames) == 1
+
+    # Different Http pagination/on_404, source, rename, or transform produce distinct cache keys
+    h1 = Dataset("api", Price, source="api", query=Http("/p", paginate=Cursor("c", "next")), cacheable=True)
+    h2 = Dataset("api", Price, source="api", query=Http("/p", on_404="empty"), cacheable=True)
+    http_cache = DictCache()
+    http_loader = Loader({"api": returning({"item_id": ["A"], "price": [1.0]})}, cache=http_cache)
+    http_loader.load(h1)
+    http_loader.load(h2)
+    assert len(http_cache.frames) == 2
+
+
+def test_as_arrow_names_offending_column_and_skips_ignored_extra_columns() -> None:
+    bad_cols = returning({"item_id": ["A", "B"], "price": [1.0, 2.0], "junk": [1, "mixed"]})
+    # extra_columns="ignore" skips unconvertible extra column
+    assert len(Loader({"db": bad_cols}).load(PRICES_SET)) == 2
+    # extra_columns="forbid" fails with SchemaError naming "junk"
+    with pytest.raises(SchemaError, match="junk"):
+        Loader({"db": bad_cols}).load(replace(PRICES_SET, extra_columns="forbid"))
+
+
+def test_fetched_at_read_only_short_circuit_layer_reads_naive_clock_batches_and_dataset_validation(tmp_path: Path) -> None:
+    # 1. fetched_at captures first attempt before retries
+    times = iter([datetime(2026, 12, 1, 10, 0, tzinfo=UTC), datetime(2026, 12, 1, 10, 5, tzinfo=UTC)])
+    reads = Reads()
+    flaky = Flaky(answers, failures=[Transient("reset")])
+    Loader({"db": flaky}, policies={"db": Policy(retries=1)}, wait=no_wait, clock=lambda: next(times), reads=reads).load(PRICES_SET)
+    assert cast("DatasetRead", reads.get("prices")).fetched_at == datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+
+    # 2. read_only short-circuits when already scoped (no nested transaction or semaphore deadlock!)
+    db = database()
+    loader = Loader({"db": db}, limits={"db": threading.Semaphore(1)})
+    with loader.read_only("db") as outer, outer.read_only("db") as inner:
+        assert inner is outer
+        inner.load(PRICES_SET)
+    assert [call.transaction for call in db.calls] == [1]
+
+    # 3. Loader.load records layer.name in reads
+    (tmp_path / "prices.csv").write_text("item_id,price\nA,2.5\n", encoding="utf-8")
+    layer = FolderLayer(Root.at(tmp_path))
+    layer_reads = Reads()
+    Loader({"file": FileSource()}, layers=[layer], reads=layer_reads).load(PRICES_SET)
+    assert cast("DatasetRead", layer_reads.get("prices")).layer == f"folder:{tmp_path}"
+
+    # 4. Reads.add handles naive datetimes
+    naive_reads = Reads()
+    naive_reads.add("p", DatasetRead(fetched_at=datetime(2026, 12, 1, 10, 5, tzinfo=UTC).replace(tzinfo=None), retries=1))
+    naive_reads.add("p", DatasetRead(fetched_at=datetime(2026, 12, 1, 10, 0, tzinfo=UTC).replace(tzinfo=None), retries=2))
+    merged_read = cast("DatasetRead", naive_reads.get("p"))
+    assert merged_read.fetched_at == datetime(2026, 12, 1, 10, 0, tzinfo=UTC).replace(tzinfo=None)
+    assert merged_read.retries == 3
+
+    # 5. batches returns [] for empty values even on whole source
+    assert Loader({"file": FileSource()}).batches(HOLDINGS_SET.file(tmp_path / "h.csv"), ()) == []
+
+    # 6. load_all rejects mismatched dataset keys and empty names
+    with pytest.raises(ValueError, match=r"does not match dataset\.name"):
+        load_all(Loader({"db": database()}), {"wrong_key": PRICES_SET}, SCOPE)
+    with pytest.raises(ValueError, match="empty name"):
+        load_all(Loader({"db": database()}), {"prices": Dataset("", Price, source="db", query="prices")}, SCOPE)
+
+    # 7. int per column coerced consistently in whole file _fetch and FolderLayer _cut
+    class IntHolding(Row):
+        portfolio_id: int
+        item_id: str
+
+    (tmp_path / "ih.csv").write_text("portfolio_id,item_id\n001,A\n2,B\n", encoding="utf-8")
+    ih_ds = Dataset("ih", IntHolding, key=("portfolio_id", "item_id"), source="db", query="h", per="portfolio_id")
+    file_loader = Loader({"file": FileSource()})
+    assert file_loader.load(ih_ds.file(tmp_path / "ih.csv"), portfolios=["1"])["item_id"].tolist() == ["A"]
+    assert Loader({"file": FileSource()}, layers=[FolderLayer(Root.at(tmp_path))]).load(ih_ds, portfolios=["1"])["item_id"].tolist() == ["A"]

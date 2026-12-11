@@ -26,8 +26,8 @@ type exactly, Arrow-backed where none does, and never `object`.
 `conform` is the boundary. Arrow converts types, in one matrix that converts only where nothing is lost; vectorized
 masks check nulls, `MaxLength`, `Literal` membership, compiled bounds, lengths and regex patterns, and keys; and
 pydantic checks any remaining rules (`AfterValidator`, transforming constraints), its output becoming the column. A row
-whose values fail is found by bisecting the same conversion that failed, so the slow path cannot disagree with the fast
-one.
+whose values fail is found by mask extraction or by bisecting the same conversion that failed, so the slow path cannot
+disagree with the fast one.
 
 Field validators (`@field_validator`, `@model_validator`) are refused: put rules in the annotation. `Row`'s own surface
 is `of` alone, so a column may be named `columns` or `empty`; pydantic still reserves `schema`, `copy`, `json`, `dict`,
@@ -37,12 +37,12 @@ import functools
 import json
 import math
 import re
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
-from decimal import ROUND_HALF_EVEN, Decimal
+from decimal import ROUND_HALF_EVEN, Context, Decimal
 from types import NoneType, UnionType
-from typing import Annotated, Literal, TypeAliasType, Union, assert_never, cast, get_args, get_origin, override
+from typing import Annotated, Literal, TypeAliasType, Union, assert_never, cast, get_args, get_origin, overload, override
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
@@ -54,6 +54,30 @@ from pydantic.fields import FieldInfo
 from fi_core import _arrow
 from fi_core.data.schema import Agg, Format, MaxLength, Precision, Zone
 from fi_core.errors import InvalidData, SchemaError
+
+__all__ = [
+    "FAILURES_SHOWN",
+    "MAX_PRECISION",
+    "SAFE_INT",
+    "Column",
+    "Extra",
+    "Kind",
+    "Missing",
+    "Naive",
+    "OnInvalid",
+    "Row",
+    "RowError",
+    "arrow_schema",
+    "columns",
+    "conform",
+    "convert_column",
+    "decimal",
+    "empty",
+    "empty_table",
+    "frame",
+    "schema_with_key",
+    "to_models",
+]
 
 type Kind = Literal["str", "int", "float", "bool", "decimal", "date", "datetime", "literal"]
 type OnInvalid = Literal["fail", "drop"]
@@ -71,12 +95,15 @@ SAFE_INT = 2**53
 """The largest integer a float holds exactly: a float converts to an `int` only within it."""
 _MIN_INT64 = -(2**63)
 _MAX_INT64 = 2**63 - 1
-_OFFSET = r"([Zz]|[+-]\d{2}(:?\d{2})?)$"
+_OFFSET = r"[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}(?::?\d{2})?)$"
+_UNICODE_SHORTHAND = re.compile(r"(?<!\\)(?:\\\\)*\\[wWdDsS]")
 _MARKERS = (Precision, MaxLength, Zone)
 _DISPLAY_MARKERS = (Format, Agg)
 _NUMERIC_KINDS: frozenset[Kind] = frozenset({"int", "float", "decimal"})
 type _BoundOp = Literal["gt", "ge", "lt", "le"]
 _BOUND_OPS: dict[str, tuple[_BoundOp, str]] = {"Gt": ("gt", "gt"), "Ge": ("ge", "ge"), "Lt": ("lt", "lt"), "Le": ("le", "le")}
+_INT64_MAPPER = {pa.int64(): pd.Int64Dtype()}.get
+_BOOL_MAPPER = {pa.bool_(): pd.BooleanDtype()}.get
 
 
 @dataclass(frozen=True)
@@ -115,11 +142,20 @@ class Row(BaseModel):
         super().__pydantic_init_subclass__(**kwargs)
         columns(cls)
 
+    @overload
     @classmethod
-    def of(cls, data: pd.DataFrame) -> pd.DataFrame:
+    def of(cls, data: pa.Table) -> pa.Table: ...
+
+    @overload
+    @classmethod
+    def of(cls, data: pd.DataFrame) -> pd.DataFrame: ...
+
+    @classmethod
+    def of(cls, data: pa.Table | pd.DataFrame) -> pa.Table | pd.DataFrame:
         """`data` projected to this row's columns, in order, conformed strictly: what a model or job returns. Columns it
         does not declare are left out; a naive datetime is refused."""
-        return frame(conform(data, cls, name=cls.__name__, extra="ignore")[0])
+        table, _ = conform(data, cls, name=cls.__name__, extra="ignore")
+        return table if isinstance(data, pa.Table) else frame(table)
 
 
 @functools.cache
@@ -152,6 +188,7 @@ class Column:
     """Optional `basis.format` display metadata for UIs and Arrow exports."""
     agg: Agg | None = None
     """Optional `basis.agg` default rollup measure."""
+    _explicit_max_length: bool = field(default=False, repr=False, compare=False)
 
 
 @functools.cache
@@ -201,8 +238,9 @@ def _unwrap(annotation: object, where: str) -> tuple[object, bool, list[object]]
             annotation, *extra = get_args(annotation)
             metadata.extend(extra)
         elif get_origin(annotation) in {Union, UnionType}:
-            members = [member for member in get_args(annotation) if member is not NoneType]
-            if len(members) != 1 or nullable:
+            args = get_args(annotation)
+            members = [member for member in args if member is not NoneType]
+            if len(members) != 1 or NoneType not in args:
                 msg = f"{where}: a column is one type, or one type | None, not {annotation}"
                 raise RowError(msg)
             nullable, annotation = True, members[0]
@@ -214,7 +252,21 @@ _KINDS: dict[object, Kind] = {str: "str", int: "int", float: "float", bool: "boo
 _ARROW: dict[Kind, pa.DataType] = {"str": pa.string(), "int": pa.int64(), "float": pa.float64(), "bool": pa.bool_(), "date": pa.date32(), "datetime": pa.timestamp("us", tz="UTC")}
 
 
-def _column(row: type[Row], name: str, info: FieldInfo) -> Column:
+def _inferred_max_length(extra_rules: Sequence[object]) -> int | None:
+    """Smallest declared positive max length from `MaxLen` / `StringConstraints.max_length`, when `MaxLength` is absent."""
+    candidates: list[int] = []
+    for item in extra_rules:
+        if isinstance(item, StringConstraints):
+            if type(item.max_length) is int and item.max_length >= 1:
+                candidates.append(item.max_length)
+        elif type(item).__module__ == "annotated_types" and type(item).__name__ == "MaxLen":
+            maximum = getattr(item, "max_length", None)
+            if type(maximum) is int and maximum >= 1:
+                candidates.append(maximum)
+    return min(candidates) if candidates else None
+
+
+def _column(row: type[Row], name: str, info: FieldInfo) -> Column:  # noqa: PLR0912 -- validates every marker and compiles checks
     where = f"{row.__name__}.{name}"
     base, nullable, inner = _unwrap(info.annotation, where)
     metadata = [*inner, *info.metadata]
@@ -234,12 +286,16 @@ def _column(row: type[Row], name: str, info: FieldInfo) -> Column:
         hint = ": use datetime, and Zone for naive values" if "Datetime" in getattr(base, "__name__", "") else ""
         msg = f"{where}: {base!r} is not a column type; use str, int, float, bool, Decimal, date, datetime or a Literal of strings{hint}"
         raise RowError(msg)
-    arrow_type, max_length, zone = _ARROW.get(kind), None, None
+    for marker_type in _MARKERS:
+        if sum(1 for item in metadata if isinstance(item, marker_type)) > 1:
+            msg = f"{where}: at most one {marker_type.__name__} marker is allowed per field"
+            raise RowError(msg)
+    arrow_type, max_length, zone, explicit_max_length = _ARROW.get(kind), None, None, False
     for item in metadata:
         match item:
-            case MaxLength(chars=chars) if kind == "str" and chars >= 1:
-                max_length = chars
-            case Precision(precision=p, scale=s) if kind == "decimal" and 1 <= p <= MAX_PRECISION and 0 <= s <= p:
+            case MaxLength(chars=chars) if kind == "str" and type(chars) is int and chars >= 1:
+                max_length, explicit_max_length = chars, True
+            case Precision(precision=p, scale=s) if kind == "decimal" and type(p) is int and type(s) is int and 1 <= p <= MAX_PRECISION and 0 <= s <= p:
                 arrow_type = pa.decimal128(p, s)
             case Zone(name=zone_name) if kind == "datetime":
                 if not _zone_exists(zone_name):
@@ -254,10 +310,14 @@ def _column(row: type[Row], name: str, info: FieldInfo) -> Column:
     if arrow_type is None:
         msg = f"{where}: a Decimal column names its precision and scale, as Annotated[Decimal, Precision(18, 4)]"
         raise RowError(msg)
+    if max_length is None and kind == "str":
+        max_length = _inferred_max_length(extra_rules)
     display_format, display_agg = _display_markers(metadata, kind=kind, arrow_type=arrow_type, extra_rules=extra_rules, where=where)
     compiled = _compile_checks(kind, arrow_type, extra_rules)
     checks, rules = ((), True) if compiled is None else (compiled, False)
-    return Column(name, kind, nullable, arrow_type, required, max_length=max_length, zone=zone, checks=checks, rules=rules, format=display_format, agg=display_agg)
+    return Column(
+        name, kind, nullable, arrow_type, required, max_length=max_length, zone=zone, checks=checks, rules=rules, format=display_format, agg=display_agg, _explicit_max_length=explicit_max_length
+    )
 
 
 def _display_markers(metadata: Sequence[object], *, kind: Kind, arrow_type: pa.DataType, extra_rules: Sequence[object], where: str) -> tuple[Format | None, Agg | None]:
@@ -374,6 +434,8 @@ def _compile_pattern(pattern: object) -> _Pattern | None:
         text = pattern
     else:
         return None
+    if _UNICODE_SHORTHAND.search(text):
+        return None  # RE2 treats \w/\d/\s as ASCII-only; fall back to pydantic for Python Unicode semantics
     try:
         _arrow.matches(pa.array([""], pa.string()), text)
     except pa.ArrowInvalid:
@@ -440,13 +502,17 @@ def schema_with_key(schema: pa.Schema, key: Sequence[str]) -> pa.Schema:
     return schema.with_metadata(existing)
 
 
+def _null_literal(length: int, categories: tuple[str, ...]) -> pa.Array:
+    return pa.DictionaryArray.from_arrays(pa.nulls(length, pa.int32()), pa.array(categories, pa.string()), ordered=True)
+
+
 def empty(row: type[Row]) -> pd.DataFrame:
     return frame(empty_table(row))
 
 
 def empty_table(row: type[Row]) -> pa.Table:
     """No rows, in `arrow_schema(row)`, a `Literal` column's dictionary holding its values, so its frame's categories do."""
-    arrays = [_convert(pa.array([], pa.string()), column, "reject") if column.kind == "literal" else pa.array([], column.arrow_type) for column in columns(row)]
+    arrays = [_null_literal(0, column.categories) if column.kind == "literal" else pa.array([], column.arrow_type) for column in columns(row)]
     return pa.Table.from_arrays(arrays, schema=arrow_schema(row))
 
 
@@ -464,9 +530,13 @@ def _series(values: pa.ChunkedArray, field: pa.Field) -> pd.Series:  # noqa: PLR
         return pd.Series(_arrow.cast_to(values, pa.float64()).to_numpy(), dtype="float64")
     if pa.types.is_integer(kind):
         as_int = _arrow.cast_to(values, pa.int64())
-        return pd.Series(pd.array(as_int, dtype="Int64")) if field.nullable or values.null_count else pd.Series(as_int.to_numpy(), dtype="int64")
+        if field.nullable or values.null_count:
+            return cast("pd.Series", as_int.to_pandas(types_mapper=_INT64_MAPPER))
+        return pd.Series(as_int.to_numpy(), dtype="int64")
     if pa.types.is_boolean(kind):
-        return pd.Series(pd.array(values, dtype="boolean")) if field.nullable or values.null_count else pd.Series(values.to_numpy(), dtype="bool")
+        if field.nullable or values.null_count:
+            return cast("pd.Series", values.to_pandas(types_mapper=_BOOL_MAPPER))
+        return pd.Series(values.to_numpy(), dtype="bool")
     if pa.types.is_string(kind) or pa.types.is_large_string(kind) or pa.types.is_string_view(kind):
         return pd.Series(values.to_pandas(), dtype="str")
     if pa.types.is_date(kind):
@@ -478,24 +548,32 @@ def _series(values: pa.ChunkedArray, field: pa.Field) -> pd.Series:  # noqa: PLR
     return pd.Series(pd.arrays.ArrowExtensionArray(values))
 
 
-def to_models[R: Row](row: type[R], data: pd.DataFrame) -> list[R]:
-    """A frame's rows as models, for a few rows you want typed attributes on."""
-    return [row.model_validate(record) for record in conform(data, row, name=row.__name__, extra="ignore")[0].to_pylist()]
+def to_models[R: Row](row: type[R], data: pa.Table | pd.DataFrame) -> list[R]:
+    """A table or frame's rows as models, for a few rows you want typed attributes on."""
+    table, _ = conform(data, row, name=row.__name__, extra="ignore")
+    return [row.model_construct(**record) for record in table.to_pylist()]
 
 
 def decimal(series: pd.Series, scale: int) -> pd.Series:
     """`series` as decimals of `scale` places, rounded half to even from each float's shortest repr (`0.1` is
     `0.10`, `2.675` is `2.68`): the explicit float to `Decimal` conversion that `conform` will not make for you."""
+    if isinstance(scale, bool) or not isinstance(scale, int) or not 0 <= scale <= MAX_PRECISION:
+        msg = f"scale must be an int from 0 to {MAX_PRECISION}, got {scale!r}"
+        raise ValueError(msg)
     quantum = Decimal(1).scaleb(-scale)
+    ctx = Context(prec=MAX_PRECISION, rounding=ROUND_HALF_EVEN)
 
     def exact(value: object) -> Decimal | None:
-        if pd.isna(cast("float", value)):
+        if isinstance(value, bool | np.bool_):
+            msg = f"{value!r} is a bool, not a finite number"
+            raise TypeError(msg)
+        if value is None or pd.isna(cast("float", value)):
             return None
         number = value if isinstance(value, Decimal) else Decimal(repr(float(cast("float", value)))) if isinstance(value, float) else Decimal(cast("int", value))
         if not number.is_finite():
             msg = f"{value!r} is not a finite number"
             raise ValueError(msg)
-        return number.quantize(quantum, rounding=ROUND_HALF_EVEN)
+        return number.quantize(quantum, rounding=ROUND_HALF_EVEN, context=ctx)
 
     values = pa.array([exact(value) for value in series.tolist()], type=pa.decimal128(MAX_PRECISION, scale))
     return pd.Series(pd.arrays.ArrowExtensionArray(values), index=series.index, name=series.name)
@@ -503,6 +581,13 @@ def decimal(series: pd.Series, scale: int) -> pd.Series:
 
 class _Refused(Exception):  # noqa: N818 -- internal: a column whose type family cannot become its row's
     pass
+
+
+class _MaskedInvalid(Exception):  # noqa: N818 -- internal: vectorized mask of invalid rows, avoiding bisection
+    def __init__(self, mask: _arrow.Values, format_error: Callable[[object], str]) -> None:
+        super().__init__()
+        self.mask = mask
+        self.format_error = format_error
 
 
 def conform(  # noqa: PLR0912 -- the pipeline's steps, in order
@@ -518,11 +603,14 @@ def conform(  # noqa: PLR0912 -- the pipeline's steps, in order
     raises `InvalidData`, listing the first rows and carrying all of them; under `drop`, they are left out. Messages
     name `name`, the column, and the row by its key."""
     declared = columns(row)
+    declared_names = frozenset(column.name for column in declared)
+    if unknown_key := [column for column in key if column not in declared_names]:
+        msg = f"{name}: key names {unknown_key}, which are not fields of {row.__name__}"
+        raise SchemaError(msg, reasons=(msg,))
     empty_input = (not data.num_columns and not data.num_rows) if isinstance(data, pa.Table) else (not len(data.columns) and not len(data))
     if empty_input:  # an empty JSON response carries no column names
         return empty_table(row), _failed(pa.table({}), [], {})
     rows = data.num_rows if isinstance(data, pa.Table) else len(data)
-    declared_names = frozenset(column.name for column in declared)
     source, problems = _as_table(data, keep=declared_names if extra == "ignore" else None)
     if extra == "forbid" and (unknown := [column for column in source.column_names if column not in declared_names]):
         problems.append(f"columns {row.__name__} does not declare: {', '.join(unknown)}")
@@ -548,7 +636,7 @@ def conform(  # noqa: PLR0912 -- the pipeline's steps, in order
     _check_limits(declared, converted, key, lambda i, c, why: _fail(failures, failed_cells, i, c, why))
     for column in declared:
         if column.rules:
-            converted[column.name] = _apply_rules(row, column, converted[column.name], lambda i, why, c=column.name: _fail(failures, failed_cells, i, c, why))
+            converted[column.name] = _apply_rules(row, column, converted[column.name], lambda i, why, c=column.name: _fail(failures, failed_cells, i, c, why), in_key=column.name in key)
     if key:
         _check_key(converted, key, failures)
     table = pa.Table.from_arrays([converted[column.name] for column in declared], schema=arrow_schema(row))
@@ -567,20 +655,77 @@ def conform(  # noqa: PLR0912 -- the pipeline's steps, in order
     return table.filter(pa.array(keep)), dropped
 
 
-def convert_column(row: type[Row], column: str, values: pa.Array | pa.ChunkedArray, *, name: str) -> pa.Array:
-    """One column's values as its field's type, as keys to match on: a patch's `"5"` matches a frame's `5`. A value
-    that does not convert raises `InvalidData`; a type that never does, `SchemaError`."""
-    found = next(item for item in columns(row) if item.name == column)
-    bad: list[str] = []
+def convert_column(row: type[Row], column: str, values: pa.Array | pa.ChunkedArray, *, name: str, check_rules: bool = False) -> pa.Array:
+    """One column's values as its field's type, as keys to match on: a patch's `"5"` matches a frame's `5`. When
+    `check_rules=True`, also enforces nullability, `MaxLength`, compiled constraints and pydantic rules. A value that
+    does not convert raises `InvalidData`; a type that never does, `SchemaError`; an unknown column, `LookupError`."""
+    found = next((item for item in columns(row) if item.name == column), None)
+    if found is None:
+        msg = f"{name}: {row.__name__} has no column {column!r}; its columns are {[item.name for item in columns(row)]}"
+        raise LookupError(msg)
+    failures: dict[int, list[str]] = {}
+    failed_cells: set[tuple[int, str]] = set()
+    flat = values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values
     try:
-        converted = _converted(values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values, found, "in_zone", lambda i, why: bad.append(f"row {i}: {why}"))
+        converted = _converted(flat, found, "in_zone", lambda i, why: _fail(failures, failed_cells, i, column, why))
     except _Refused as refused:
         msg = f"{name}.{column}: {refused}"
         raise SchemaError(msg, reasons=(str(refused),)) from None
-    if bad:
+    if check_rules:
+        _check_limits((found,), {column: converted}, (), lambda i, c, why: _fail(failures, failed_cells, i, c, why))
+        if found.rules:
+            converted = _apply_rules(row, found, converted, lambda i, why: _fail(failures, failed_cells, i, column, why))
+    if failures:
+        bad = [f"row {i}: {why}" for i in sorted(failures) for _, why in _split(failures[i])]
         msg = f"{name}.{column}: " + "; ".join(bad[:FAILURES_SHOWN])
         raise InvalidData(msg, reasons=tuple(bad))
     return converted
+
+
+def table_from_conformed(data: pd.DataFrame, row: type[Row], *, name: str) -> pa.Table:
+    """Convert an already-conformed DataFrame (e.g. from cache or `loaded`) back to `arrow_schema(row)` via Arrow casts
+    without re-running `AfterValidator` rules."""
+    declared = columns(row)
+    declared_names = frozenset(column.name for column in declared)
+    if not len(data) and not len(data.columns):
+        return empty_table(row)
+    source, problems = _as_table(data, keep=declared_names)
+    converted: dict[str, pa.Array] = {}
+    failures: dict[int, list[str]] = {}
+    failed_cells: set[tuple[int, str]] = set()
+    for column in declared:
+        if column.name not in source.column_names:
+            problems.append(f"{column.name}: missing, and {row.__name__} has no default for it")
+            continue
+        try:
+            converted[column.name] = _converted(source.column(column.name).combine_chunks(), column, "in_zone", lambda i, why, c=column.name: _fail(failures, failed_cells, i, c, why))
+        except _Refused as refused:
+            problems.append(f"{column.name}: {refused}")
+    if problems:
+        msg = f"{name} does not match {row.__name__}:\n" + "\n".join(f"  - {problem}" for problem in problems)
+        raise SchemaError(msg, reasons=tuple(problems))
+    if failures:
+        reasons = tuple(f"{name}.{c} at row {i}: {why}" for i in sorted(failures) for c, why in _split(failures[i]))
+        msg = f"{name}: {len(failures)} rows fail conversion\n" + "\n".join(reasons[:FAILURES_SHOWN])
+        raise InvalidData(msg, reasons=reasons)
+    return pa.Table.from_arrays([converted[column.name] for column in declared], schema=arrow_schema(row))
+
+
+def table_from_records(records: Sequence[Mapping[str, object]], row: type[Row]) -> pa.Table:
+    """Build a canonical `arrow_schema(row)` table from already-validated Python record mappings without re-running rules."""
+    if not records:
+        return empty_table(row)
+    arrays: list[pa.Array] = []
+    for column in columns(row):
+        vals = [record.get(column.name) for record in records]
+        if column.kind == "literal":
+            if all(v is None for v in vals):
+                arrays.append(_null_literal(len(vals), column.categories))
+            else:
+                arrays.append(_convert(pa.array(vals, pa.string()), column, "reject"))
+        else:
+            arrays.append(pa.array(vals, type=column.arrow_type))
+    return pa.Table.from_arrays(arrays, schema=arrow_schema(row))
 
 
 _SEP = "\x1f"
@@ -601,6 +746,12 @@ def _as_table(data: pa.Table | pd.DataFrame, *, keep: frozenset[str] | None = No
     """Everything becomes Arrow first: a frame column by column, so one that will not names itself. When `keep` is
     given (extra columns ignored), undeclared columns are skipped without converting them."""
     if isinstance(data, pa.Table):
+        names = [column for column in data.column_names if keep is None or column in keep]
+        if repeated := sorted({column for column in names if names.count(column) > 1}):
+            return pa.table({}), [f"columns repeated: {', '.join(repeated)}"]
+        if keep is not None:
+            indices = [i for i, column in enumerate(data.column_names) if column in keep]
+            return data.select(indices), []
         return data, []
     selected = [(column, str(column)) for column in data.columns if keep is None or str(column) in keep]
     names = [label for _, label in selected]
@@ -642,17 +793,31 @@ def _converted(values: pa.Array, column: Column, naive: Naive, fail: Callable[[i
             msg = f"a {part.type} column cannot become {column.kind}: {_first_line(error)}"
             raise _Refused(msg) from None
 
-    try:
-        return convert(values)
-    except pa.ArrowInvalid as error:
-        bad = _failing(values, convert)
-        if not bad:
-            raise _Refused(_first_line(error)) from None
-    for i, why in bad:
-        fail(i, why)
-    mask = np.zeros(len(values), dtype=bool)
-    mask[[i for i, _ in bad]] = True
-    return convert(_arrow_if_else(pa.array(mask), pa.nulls(len(values), values.type), values))
+    masked_out = np.zeros(len(values), dtype=bool)
+    current = values
+    while True:
+        try:
+            return convert(current)
+        except _MaskedInvalid as masked:
+            indices = np.flatnonzero(_mask(masked.mask))
+            bad = [(int(i), masked.format_error(values[int(i)].as_py())) for i in indices if not masked_out[int(i)]]
+            if not bad:
+                msg = "column failed conversion"
+                raise _Refused(msg) from None
+        except pa.ArrowInvalid as error:
+            if not len(current):
+                bad = []
+            elif len(current) == 1:
+                bad = [(0, _first_line(error))] if not masked_out[0] else []
+            else:
+                mid = len(current) // 2
+                bad = [item for item in _failing(current.slice(0, mid), convert, 0) + _failing(current.slice(mid), convert, mid) if not masked_out[item[0]]]
+            if not bad:
+                raise _Refused(_first_line(error)) from None
+        for idx, why in bad:
+            fail(idx, why)
+            masked_out[idx] = True
+        current = _arrow_if_else(pa.array(masked_out), pa.nulls(len(values), values.type), values)
 
 
 def _arrow_if_else(mask: pa.Array, left: pa.Array, right: pa.Array) -> pa.Array:
@@ -660,9 +825,13 @@ def _arrow_if_else(mask: pa.Array, left: pa.Array, right: pa.Array) -> pa.Array:
 
 
 def _failing(values: pa.Array, convert: Callable[[pa.Array], pa.Array], lo: int = 0) -> list[tuple[int, str]]:
-    """The values `convert` refuses, with why, found by bisecting it: the happy path pays nothing."""
+    """The values `convert` refuses, with why, found by mask extraction or by bisecting it: the happy path pays nothing."""
+    if not len(values):
+        return []
     try:
         convert(values)
+    except _MaskedInvalid as masked:
+        return [(lo + int(i), masked.format_error(values[int(i)].as_py())) for i in np.flatnonzero(_mask(masked.mask))]
     except pa.ArrowInvalid as error:
         if len(values) == 1:
             return [(lo, _first_line(error))]
@@ -676,11 +845,11 @@ def _is_text(kind: pa.DataType) -> bool:
 
 
 def _convert(values: pa.Array, column: Column, naive: Naive) -> pa.Array:  # noqa: C901, PLR0911, PLR0912 -- the conversion matrix, one branch per (source family, target kind)
-    """The matrix: raises `pa.ArrowInvalid` for a value that will not convert without loss, `_Refused` for a type
-    family that never does."""
+    """The matrix: raises `_MaskedInvalid` or `pa.ArrowInvalid` for a value that will not convert without loss,
+    `_Refused` for a type family that never does."""
     kind, target = values.type, column.arrow_type
     if pa.types.is_null(kind):
-        return pa.nulls(len(values), target)
+        return _null_literal(len(values), column.categories) if column.kind == "literal" else pa.nulls(len(values), target)
     text, integer, floating, decimal_ = _is_text(kind), pa.types.is_integer(kind), pa.types.is_floating(kind), pa.types.is_decimal(kind)
     match column.kind:
         case "str" if text:
@@ -692,14 +861,14 @@ def _convert(values: pa.Array, column: Column, naive: Naive) -> pa.Array:  # noq
             return _cast(values, target, safe=False)
         case "float" if floating or integer or decimal_ or text:
             converted = _cast(values, target)
-            if _arrow.any_true(_arrow.invert(_arrow.fill_null(_arrow.is_finite(converted), value=True))):
-                msg = f"{_first(values, _arrow.invert(_arrow.fill_null(_arrow.is_finite(converted), value=True)))!r} is not a finite number"
-                raise pa.ArrowInvalid(msg)
+            bad = _arrow.invert(_arrow.fill_null(_arrow.is_finite(converted), value=True))
+            if _arrow.any_true(bad):
+                raise _MaskedInvalid(bad, lambda v: f"{v!r} is not a finite number")
             return converted
         case "decimal" if decimal_ or text:
             return _cast(values, target)
         case "decimal" if integer:
-            return _cast(_cast(_cast(values, pa.int64()), pa.decimal128(MAX_PRECISION, 0)), target)
+            return _cast(_cast(values, pa.decimal128(MAX_PRECISION, 0)), target)
         case "decimal" if floating:
             msg = f"a float column does not convert to {target} exactly: round it explicitly, as fi_core.data.decimal(series, {target.scale})"
             raise _Refused(msg)
@@ -707,16 +876,14 @@ def _convert(values: pa.Array, column: Column, naive: Naive) -> pa.Array:  # noq
             return _cast(values, target)
         case "bool" if integer:
             if _arrow.any_true(bad := _arrow.and_(_arrow.is_valid(values), _arrow.invert(_arrow.is_in(values, pa.array([0, 1], kind))))):
-                msg = f"{_first(values, bad)!r} is not a boolean: only 0 and 1 are"
-                raise pa.ArrowInvalid(msg)
+                raise _MaskedInvalid(bad, lambda v: f"{v!r} is not a boolean: only 0 and 1 are")
             return _cast(values, target)
         case "date" if pa.types.is_date(kind) or text:
             return _cast(values, target)
         case "date" if pa.types.is_timestamp(kind) and kind.tz is None:
             dates = _cast(values, target, safe=False)
             if _arrow.any_true(bad := _arrow.fill_null(_arrow.not_equal(_cast(dates, kind), values), value=False)):
-                msg = f"{_first(values, bad)} has a time of day, so it is not a date"
-                raise pa.ArrowInvalid(msg)
+                raise _MaskedInvalid(bad, lambda v: f"{v} has a time of day, so it is not a date")
             return dates
         case "datetime" if pa.types.is_timestamp(kind) and kind.tz is not None:
             return _microseconds(values, target)
@@ -729,8 +896,8 @@ def _convert(values: pa.Array, column: Column, naive: Naive) -> pa.Array:  # noq
         case "literal" if text:
             index = _arrow.index_in(values, pa.array(column.categories, pa.string()))
             if _arrow.any_true(bad := _arrow.and_(_arrow.is_valid(values), _arrow.is_null(index))):
-                msg = f"{_first(values, bad)!r} is not one of {list(column.categories)}"
-                raise pa.ArrowInvalid(msg)
+                categories = list(column.categories)
+                raise _MaskedInvalid(bad, lambda v: f"{v!r} is not one of {categories}")
             return pa.DictionaryArray.from_arrays(_cast(index, pa.int32()), pa.array(column.categories, pa.string()), ordered=True)
         case _:
             pass
@@ -742,10 +909,6 @@ def _cast(values: pa.Array, target: pa.DataType, *, safe: bool = True) -> pa.Arr
     return cast("pa.Array", _arrow.cast_to(values, target, safe=safe))
 
 
-def _first(values: pa.Array, mask: _arrow.Values) -> object:
-    return values.filter(cast("pa.Array", mask))[0].as_py()
-
-
 def _check_whole(values: pa.Array) -> None:
     """A float becomes an int only if it is whole and within `SAFE_INT`: past it, a float has already lost digits."""
     as_float = _cast(values, pa.float64())
@@ -754,8 +917,7 @@ def _check_whole(values: pa.Array) -> None:
     small = _arrow.invert(_arrow.greater(_arrow.abs_of(as_float), float(SAFE_INT)))
     bad = _arrow.fill_null(_arrow.invert(_arrow.and_(whole, small)), value=False)
     if _arrow.any_true(bad):
-        msg = f"{_first(values, bad)!r} is not a whole number within ±2**53, so it is not an int without loss"
-        raise pa.ArrowInvalid(msg)
+        raise _MaskedInvalid(bad, lambda v: f"{v!r} is not a whole number within ±2**53, so it is not an int without loss")
 
 
 def _microseconds(values: pa.Array, target: pa.DataType) -> pa.Array:
@@ -781,11 +943,11 @@ def _naive_refusal(column: Column, naive: Naive) -> str:
 def _parsed_datetimes(values: pa.Array, column: Column, naive: Naive) -> pa.Array:
     """ISO 8601 text: with an offset, an instant; without one, a wall time in the column's zone, where that is allowed."""
     aware = _arrow.fill_null(_arrow.matches(values, _OFFSET), value=True)
-    if not _arrow.any_true(_arrow.invert(aware)):
+    if not _arrow.any_true(missing_offset := _arrow.invert(aware)):
         return _cast(values, column.arrow_type)
     if naive == "reject" or column.zone is None:
-        msg = f"{_first(values, _arrow.invert(aware))!r} has no offset: " + _naive_refusal(column, naive)
-        raise pa.ArrowInvalid(msg)
+        suffix = _naive_refusal(column, naive)
+        raise _MaskedInvalid(missing_offset, lambda v: f"{v!r} has no offset: {suffix}")
     nulls = pa.nulls(len(values), values.type)
     instants = _cast(_arrow_if_else(cast("pa.Array", aware), values, nulls), column.arrow_type)
     walls = _localized(_cast(_arrow_if_else(cast("pa.Array", aware), nulls, values), pa.timestamp("us")), column.zone)
@@ -809,8 +971,9 @@ def _check_limits(declared: Sequence[Column], converted: dict[str, pa.Array], ke
                 fail(int(i), column.name, why)
         if not len(values):
             continue
-        lengths = _arrow.utf8_length(values) if column.max_length is not None or any(isinstance(check, _Length) for check in column.checks) else None
-        if column.max_length is not None and lengths is not None:
+        check_explicit_max = column._explicit_max_length and column.max_length is not None  # noqa: SLF001 -- internal column metadata
+        lengths = _arrow.utf8_length(values) if check_explicit_max or any(isinstance(check, _Length) for check in column.checks) else None
+        if column._explicit_max_length and column.max_length is not None and lengths is not None:  # noqa: SLF001 -- internal column metadata
             bad = _arrow.fill_null(_arrow.greater(lengths, column.max_length), value=False)
             if _arrow.any_true(bad):
                 for i in np.flatnonzero(_mask(bad)):
@@ -862,13 +1025,43 @@ def _adapter(row: type[Row], name: str) -> TypeAdapter[list[object]]:
     return TypeAdapter(list[annotation], config=ConfigDict(allow_inf_nan=False))  # ty: ignore[invalid-type-form] -- built from the row's field at runtime
 
 
-def _apply_rules(row: type[Row], column: Column, values: pa.Array, fail: Callable[[int, str], None]) -> pa.Array:
+def _check_post_rule_value(column: Column, value: object, *, in_key: bool = False) -> str | None:  # noqa: PLR0911 -- one check per kind
+    if value is None:
+        return "is null, and the key may have no null" if in_key else (None if column.nullable else "is null, and the field may not be")
+    match column.kind:
+        case "int" if isinstance(value, bool) or not isinstance(value, int | np.integer):
+            return f"{value!r} is not an int"
+        case "date" if not isinstance(value, date) or isinstance(value, datetime):
+            return f"{value!r} is not a date"
+        case "float" if isinstance(value, float | np.floating) and not math.isfinite(float(value)):
+            return f"{value!r} is not a finite number"
+        case "decimal" if isinstance(value, Decimal) and not value.is_finite():
+            return f"{value!r} is not a finite number"
+        case "datetime" if isinstance(value, datetime) and value.tzinfo is None:
+            return f"{value!r} is a naive datetime: aware datetime required"
+        case "str" if column.max_length is not None and isinstance(value, str) and len(value) > column.max_length:
+            return _post_rule_length_error(column, value)
+        case "literal" if not isinstance(value, str) or value not in column.categories:
+            return f"{value!r} is not one of {list(column.categories)}"
+        case _:
+            return None
+
+
+def _post_rule_length_error(column: Column, value: str) -> str:
+    if column._explicit_max_length:  # noqa: SLF001 -- internal column metadata
+        return f"{value!r} is {len(value)} characters, more than its MaxLength({column.max_length})"
+    unit = "character" if column.max_length == 1 else "characters"
+    return f"String should have at most {column.max_length} {unit} (got {value!r})"
+
+
+def _apply_rules(row: type[Row], column: Column, values: pa.Array, fail: Callable[[int, str], None], *, in_key: bool = False) -> pa.Array:
     """The field's pydantic rules over the column: a value that breaks one fails its row, and the validated values are
-    the column, so a validator that transforms keeps working."""
+    the column, so a validator that transforms keeps working. Re-checks post-validator invariants (`is_finite`, aware
+    datetime, `MaxLength`, Arrow type compatibility) so an `AfterValidator` cannot violate the Arrow contract."""
     adapter = _adapter(row, column.name)
     python = values.to_pylist()
     try:
-        validated = adapter.validate_python(python)
+        validated: list[object] = list(adapter.validate_python(python))
     except ValidationError as error:
         bad: set[int] = set()
         for found in error.errors():
@@ -878,9 +1071,41 @@ def _apply_rules(row: type[Row], column: Column, values: pa.Array, fail: Callabl
         good = [i for i in range(len(python)) if i not in bad]
         kept = iter(adapter.validate_python([python[i] for i in good]))
         validated = [next(kept) if i not in bad else None for i in range(len(python))]
+    for i, value in enumerate(validated):
+        if (problem := _check_post_rule_value(column, value, in_key=in_key)) is not None:
+            fail(i, problem)
+            validated[i] = None
+    return _rebuild_arrow(column, validated, fail)
+
+
+def _rebuild_arrow(column: Column, validated: list[object], fail: Callable[[int, str], None]) -> pa.Array:
+    target = pa.string() if column.kind == "literal" else column.arrow_type
+    try:
+        rebuilt = pa.array(validated, type=target)
+    except pa.ArrowInvalid, pa.ArrowTypeError, OverflowError:
+        for i, value in enumerate(validated):
+            if value is None:
+                continue
+            try:
+                pa.array([value], type=target)
+            except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError) as error:
+                fail(i, f"{_first_line(error)} (got {value!r})")
+                validated[i] = None
+        rebuilt = pa.array(validated, type=target)
     if column.kind == "literal":
-        return _convert(pa.array(validated, pa.string()), column, "reject")
-    return pa.array(validated, type=column.arrow_type)
+        if all(value is None for value in validated):
+            return _null_literal(len(validated), column.categories)
+        return _convert(rebuilt, column, "reject")
+    return rebuilt
+
+
+def _normalized_key(values: pa.Array) -> pa.Array:
+    """Normalize IEEE `-0.0` to `+0.0` so Arrow unique and pandas groupby agree on float keys."""
+    if not pa.types.is_floating(values.type):
+        return values
+    zeros = pa.array([0.0] * len(values), pa.float64())
+    is_zero = cast("pa.Array", _arrow.fill_null(_arrow.equal(values, 0.0), value=False))
+    return _arrow_if_else(is_zero, zeros, values)
 
 
 def _check_key(converted: dict[str, pa.Array], key: Sequence[str], failures: dict[int, list[str]]) -> None:
@@ -888,12 +1113,13 @@ def _check_key(converted: dict[str, pa.Array], key: Sequence[str], failures: dic
     rows = len(converted[key[0]])
     if not rows:
         return
-    if len(key) == 1 and not failures and len(_arrow.unique(converted[key[0]])) == rows:
+    normalized = {column: _normalized_key(converted[column]) for column in key}
+    if len(key) == 1 and not failures and len(_arrow.unique(normalized[key[0]])) == rows:
         return
     passing = np.ones(rows, dtype=bool)
     if failures:
         passing[list(failures)] = False
-    keys = frame(pa.table({column: converted[column] for column in key}))
+    keys = frame(pa.table(normalized))
     if failures:
         keys = keys[passing]
     sizes = keys.assign(_rows=1).groupby(list(key), dropna=False, observed=True, sort=False)["_rows"].transform("size").to_numpy()
@@ -917,8 +1143,17 @@ def _describer(source: pa.Table, key: Sequence[str]) -> Callable[[int], str]:
 def _failed(source: pa.Table, rows: Sequence[int], reasons: dict[int, list[str]]) -> pd.DataFrame:
     """The failing rows, each value as text, null as null, with their `reason`, a row's joined by `; `."""
     picked = source.take(pa.array(rows, pa.int64())) if source.num_columns else source
-    text = {column: pd.Series([None if value is None else str(value) for value in picked.column(column).to_pylist()], dtype="str") for column in picked.column_names}
-    return pd.DataFrame({**text, "reason": pd.Series(["; ".join(reasons[i]) for i in rows], dtype="str")})
+    existing = set(picked.column_names)
+    text: dict[str, pd.Series] = {}
+    for column in picked.column_names:
+        target = column
+        if target == "reason":
+            target = "_reason"
+            while target in existing or target in text:
+                target = f"_{target}"
+        text[target] = pd.Series([None if value is None else str(value) for value in picked.column(column).to_pylist()], dtype="str")
+    text["reason"] = pd.Series(["; ".join(reasons[i]) for i in rows], dtype="str")
+    return pd.DataFrame(text)
 
 
 def _first_line(error: BaseException) -> str:

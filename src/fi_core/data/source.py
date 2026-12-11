@@ -20,6 +20,8 @@ from fi_core.errors import Unavailable
 if TYPE_CHECKING:
     from fi_core.data.dataset import Http
 
+__all__ = ["Bind", "Columns", "Source", "SourceConfig", "TooManyRowsError", "Transient"]
+
 type Bind = str | int | float | date | datetime | tuple[str, ...] | tuple[int, ...] | tuple[float, ...] | tuple[date, ...] | tuple[datetime, ...]
 """A value a query takes: a scope bind such as `as_of_date`, a need, or a batch of ids."""
 type Columns = dict[str, list[object]]

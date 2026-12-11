@@ -20,9 +20,11 @@ write protocol. Frameworks own jobs, models, ledgers, runs and CLIs; none of tha
   `banned-api`); call `pyarrow.compute` only through `fi_core._arrow`.
 - **Errors pickle as themselves**, with their fields, and each carries its `ExitCode`. Exit code numbers never change:
   schedulers act on them.
-- **One definition per concept.** Exit codes are `fi_core.errors`'; owner, SLA, runbook, schedules and assets are
-  `fi_core.meta`'s pydantic models; the manifest is `fi_core.manifest`'s; the termination log is `fi_core.status`'s;
-  the environments file is `fi_core.environments`' model. Never add a second, plain copy of one for some other reader.
+- **One definition per concept.** Exit codes are `fi_core.errors`'; owner, SLA, runbook, schedules (`schedule_timezone`),
+  run labels and assets (`Asset.table`, `Asset.output`, `Asset.file`, `Asset.http`) are `fi_core.meta`'s pydantic models;
+  run parameters are `fi_core.params`'s; frame diffs and shadow routes use explicit `atol`/`rtol`; the manifest is
+  `fi_core.manifest`'s; the termination log is `fi_core.status`'s; the environments file and `.env` loading
+  (`load_env_file`) are `fi_core.environments`'s. Never add a second, plain copy of one for some other reader.
 - **Fail closed on secrets:** `fi_core._vars.is_secret` calls a variable a secret unless its name or key shows it is
   safe. Only widen the safe lists with a reason; never weaken a sensitive indicator.
 - **Secure MSSQL logins:** `fi_core.drivers._login` defaults to `Encrypt=yes` and `TrustServerCertificate=no`. Never

@@ -27,6 +27,7 @@ BYTE)` columns describe their length in bytes; a `TIMESTAMP WITH LOCAL TIME ZONE
 kind of column takes, since its instants follow the session's zone. Writes are never retried."""
 
 import logging
+import math
 import re
 import threading
 import time
@@ -39,7 +40,7 @@ from typing import Literal, Protocol, TypeGuard
 
 import oracledb
 import pyarrow as pa
-from pydantic import ConfigDict, SecretStr
+from pydantic import ConfigDict, SecretStr, field_validator
 
 from fi_core import _arrow
 from fi_core._vars import substitute
@@ -82,10 +83,26 @@ class OracleConfig(SourceConfig):
     only when a write begins. Without one, the database's own login writes. Other keys, such as a framework's
     `ledger`, are the framework's."""
 
+    @field_validator("dsn", "user")
+    @classmethod
+    def _non_blank(cls, value: str) -> str:
+        if not value.strip():
+            msg = "must not be blank"
+            raise ValueError(msg)
+        return value.strip()
+
+    @field_validator("password")
+    @classmethod
+    def _non_empty_password(cls, value: SecretStr) -> SecretStr:
+        if not value.get_secret_value():
+            msg = "password must not be empty"
+            raise ValueError(msg)
+        return value
+
     def write_login(self, environ: Mapping[str, str] | None = None) -> OracleConfig:
         """The config a write connects with: the `write` table's login, its `${VAR}`s replaced from `environ` (default
         `os.environ`); or this config, where there is no `write` table or it names no login. A login's `user` and
-        `password` come together: a credential is never inherited."""
+        `password` come together whenever any login key is overridden: a credential is never inherited."""
         if self.write is None or not {str(key) for key in self.write} & set(_LOGIN_KEYS):
             return self
         where = f"the write login of Oracle at {self.dsn}"
@@ -95,6 +112,9 @@ class OracleConfig(SourceConfig):
         login = {str(key): value for key, value in block.items()}
         if ("user" in login) != ("password" in login):
             msg = f"{where} names {'a user' if 'user' in login else 'a password'} alone: give it both user and password"
+            raise ValueError(msg)
+        if "user" not in login:
+            msg = f"{where} overrides dsn without credentials: give it both user and password"
             raise ValueError(msg)
         values = self.model_dump(exclude={"write", "password"}) | {"password": self.password.get_secret_value()} | login
         return OracleConfig.model_validate(values)
@@ -164,7 +184,8 @@ CLIENT = OracleClient()
 
 
 def login(config: OracleConfig) -> Connection:
-    return oracledb.connect(user=config.user, password=config.password.get_secret_value(), dsn=config.dsn)
+    deadline = min(CONNECT_TIMEOUT_S, config.timeout_s)
+    return oracledb.connect(user=config.user, password=config.password.get_secret_value(), dsn=config.dsn, tcp_connect_timeout=deadline)
 
 
 def connect_to(config: OracleConfig, /, *, log_in: Callable[[OracleConfig], Connection] = login, client: OracleClient = CLIENT) -> Connection:
@@ -181,7 +202,7 @@ def connect_to(config: OracleConfig, /, *, log_in: Callable[[OracleConfig], Conn
         msg = f"Oracle at {config.dsn} accepted a connection but did not log in within {deadline:g}s: the listener or the database is hung"
         raise TimeoutError(msg)
     connection = connected.result()
-    connection.call_timeout = int(config.timeout_s * 1000)  # milliseconds, per round trip
+    connection.call_timeout = max(1, math.ceil(config.timeout_s * 1000))  # milliseconds, per round trip (0 disables timeout)
     return connection
 
 
@@ -269,8 +290,14 @@ class OracleDatabase:
     def read_only(self) -> Generator[OracleTransaction]:
         with closing(self._open(self.config, access="read")) as connection:
             if self.config.isolation == "read_only":
-                with closing(connection.cursor()) as cursor:
-                    cursor.execute("SET TRANSACTION READ ONLY")
+                try:
+                    with closing(connection.cursor()) as cursor:
+                        cursor.execute("SET TRANSACTION READ ONLY")
+                except Exception as error:
+                    if transient(error):
+                        msg = f"starting read-only transaction on Oracle at {self.config.dsn} failed: {error}"
+                        raise Transient(msg) from error
+                    raise
             try:
                 yield OracleTransaction(connection, self.config.max_rows)
             finally:
@@ -285,7 +312,7 @@ class OracleDatabase:
                 yield writer
             finally:
                 if not writer.committed:
-                    _sql.quietly("roll back an uncommitted write", connection.rollback, dsn=self.config.dsn)
+                    _sql.quietly("roll back an uncommitted write", connection.rollback, dsn=login.dsn)
 
     def _open(self, config: OracleConfig, *, access: Literal["read", "write"]) -> Connection:
         start = time.perf_counter()
@@ -329,14 +356,26 @@ class OracleTransaction:
 def _fetch(connection: Connection, sql: str, binds: Mapping[str, object], *, query: str | Http, max_rows: int) -> pa.Table:
     """A query's rows as Arrow, lower-cased, raising `Transient` for a failure a retry may get past."""
     start = time.perf_counter()
+    created_lobs: list[object] = []
     try:
-        lobs = {name: connection.createlob(oracledb.DB_TYPE_CLOB, value) if _long(value) else value for name, value in binds.items()}
+        lobs: dict[str, object] = {}
+        for name, value in binds.items():
+            if _long(value):
+                lob = connection.createlob(oracledb.DB_TYPE_CLOB, value)
+                created_lobs.append(lob)
+                lobs[name] = lob
+            else:
+                lobs[name] = value
         table = _read(connection, sql, lobs, max_rows=max_rows, what=_sql.label(query))
     except Exception as error:
         if transient(error):
             msg = f"{_sql.label(query)} failed: {error}"
             raise Transient(msg) from error
         raise
+    finally:
+        for lob in created_lobs:
+            if callable(close := getattr(lob, "close", None)):
+                _sql.quietly("close temporary CLOB", close)
     log.info("query", extra={"query": _sql.label(query), "rows": table.num_rows, "query_ms": ms_since(start)})
     return table
 
@@ -364,10 +403,18 @@ def _read(connection: Connection, sql: str, binds: dict[str, object] | list[obje
             )
         raise
     if not tables:  # a query that returned no batch at all: its columns, and no rows
-        return pa.table({str(column.name).lower(): pa.array([], pa.null()) for column in _described(connection, sql, binds)})
+        return pa.table({str(column.name).lower(): pa.array([], pa.null()) for column in (_described(connection, sql, binds) or ())})
     combined = pa.concat_tables(tables)
     if beyond := {name.lower(): value for name in combined.column_names if (value := _beyond_whole(combined.column(name))) is not None}:
-        for column in _described(connection, sql, binds):
+        described = _described(connection, sql, binds)
+        if described is None:
+            cols = ", ".join(sorted(beyond))
+            msg = (
+                f"{what}: column(s) {cols} hold float values beyond 2^53 and the query could not be described to verify whether they are unconstrained NUMBERs: "
+                "cast exact numbers explicitly as NUMBER(p,s) or TO_CHAR(...)"
+            )
+            raise InvalidData(msg)
+        for column in described:
             name = str(column.name).lower()
             if name in beyond and column.type_code is oracledb.DB_TYPE_NUMBER and column.precision == 0 and column.scale == _NO_SCALE:
                 msg = (
@@ -387,17 +434,17 @@ def _beyond_whole(values: pa.ChunkedArray) -> float | None:
     return largest if isinstance(largest, float) and largest > WHOLE else None
 
 
-def _described(connection: Connection, sql: str, binds: dict[str, object] | list[object]) -> Sequence[Described]:
-    """A query's columns, as the query wrapped to select no row describes them; none where the wrapper cannot
-    describe it, as when two of its columns share a name, which the query itself then reports as it runs."""
+def _described(connection: Connection, sql: str, binds: dict[str, object] | list[object]) -> Sequence[Described] | None:
+    """A query's columns, as the query wrapped to select no row describes them; None where the wrapper cannot
+    describe it."""
+    cleaned = sql.rstrip().rstrip(";")
     try:
         with closing(connection.cursor()) as cursor:
-            cursor.execute(f"SELECT * FROM ({sql}) WHERE 1 = 0", binds or None)
+            cursor.execute(f"SELECT * FROM ({cleaned}) WHERE 1 = 0", binds or None)
             return list(cursor.description or ())
     except oracledb.DatabaseError:
-        log.debug("could not describe a query's columns", exc_info=True)
-        none: list[Described] = []
-        return none
+        log.warning("could not describe a query's columns", exc_info=True)
+        return None
 
 
 def _execute(connection: Connection, statement: str, binds: Sequence[object] = ()) -> int:
@@ -488,9 +535,10 @@ class OracleTable:
             return _execute(self.connection, f"DELETE FROM {self.name}{where}", between)
         if not len(matching):
             return 0  # no row matches none
-        found, rows = self._bound(_sql.distinct(matching))
+        distinct_rows = _sql.distinct(matching)
+        found = _sql.declared(self.row, distinct_rows.column_names)
         matches = [f"{_q(column.name)} = :{index}" for index, column in enumerate(found, 1)]
-        return self._many(f"DELETE FROM {self.name} WHERE {' AND '.join(matches + conditions)}", found, [(*row, *between) for row in rows])
+        return self._many(f"DELETE FROM {self.name} WHERE {' AND '.join(matches + conditions)}", distinct_rows, extra_tail=between)
 
     def upsert(self, rows: pa.Table) -> int:
         key = _sql.require_key(self.name, self.key, "upsert")
@@ -509,13 +557,13 @@ class OracleTable:
     def insert(self, rows: pa.Table) -> int:
         if not len(rows):
             return 0
-        found, values = self._bound(rows)
-        inserted = self._many(f"INSERT INTO {self.name} ({', '.join(_q(column.name) for column in found)}) VALUES ({_positions(len(found))})", found, values)
+        found = _sql.declared(self.row, rows.column_names)
+        inserted = self._many(f"INSERT INTO {self.name} ({', '.join(_q(column.name) for column in found)}) VALUES ({_positions(len(found))})", rows)
         _sql.check_count(f"the insert into {self.name}", len(rows), inserted)
         return inserted
 
     def _merge(self, rows: pa.Table, key: Sequence[str], *, update: bool) -> int:
-        found, values = self._bound(rows)
+        found = _sql.declared(self.row, rows.column_names)
         names = [column.name for column in found]
         source = ", ".join(f":{index} AS {_q(name)}" for index, name in enumerate(names, 1))
         on = " AND ".join(f"t.{_q(name)} = s.{_q(name)}" for name in key)
@@ -523,7 +571,7 @@ class OracleTable:
         if update and (changed := [name for name in names if name not in key]):
             statement += f" WHEN MATCHED THEN UPDATE SET {', '.join(f't.{_q(name)} = s.{_q(name)}' for name in changed)}"
         statement += f" WHEN NOT MATCHED THEN INSERT ({', '.join(map(_q, names))}) VALUES ({', '.join(f's.{_q(name)}' for name in names)})"
-        return self._many(statement, found, values)
+        return self._many(statement, rows)
 
     def _bound(self, rows: pa.Table) -> tuple[list[Column], list[tuple[object, ...]]]:
         """Rows as Oracle binds them: as `_sql.for_binding` leaves them, and booleans as 0 and 1 where the column is a
@@ -535,15 +583,23 @@ class OracleTable:
             return found, values
         return found, [tuple(int(value) if index in numbers and isinstance(value, bool) else value for index, value in enumerate(row)) for row in values]
 
-    def _many(self, statement: str, found: Sequence[Column], rows: list[tuple[object, ...]]) -> int:
-        """Run `statement` for `rows`, `WRITE_ROWS` at a time, each string column holding one longer than
-        `VARCHAR2_BYTES` bound as a CLOB; the rows it touched."""
+    def _many(self, statement: str, rows: pa.Table, *, extra_tail: Sequence[object] = ()) -> int:
+        """Run `statement` for `rows`, `WRITE_ROWS` at a time, slicing Arrow chunks before Python materialization,
+        each string column holding one longer than `VARCHAR2_BYTES` bound as a CLOB."""
         written = 0
+        had_clobs = False
         with closing(self.connection.cursor()) as cursor:
-            for part in _sql.slices(rows):
-                if clobs := [index for index, column in enumerate(found) if _sql.kind_of(column) == "str" and any(_long(row[index]) for row in part)]:
+            for chunk in _sql.arrow_slices(rows):
+                found, values = self._bound(chunk)
+                part = [(*row, *extra_tail) for row in values] if extra_tail else values
+                clobs = [index for index, column in enumerate(found) if _sql.kind_of(column) == "str" and any(_long(row[index]) for row in part)]
+                if clobs:
                     cursor.setinputsizes(*(oracledb.DB_TYPE_CLOB if index in clobs else None for index in range(len(part[0]))))
-                cursor.executemany(statement, list(part))
+                    had_clobs = True
+                elif had_clobs:
+                    cursor.setinputsizes()
+                    had_clobs = False
+                cursor.executemany(statement, part)
                 written += cursor.rowcount
         return written
 
@@ -561,8 +617,7 @@ def _column(row: Iterable[object]) -> DestColumn:
     `data_length` bytes, however few characters they make; `NCHAR` and `NVARCHAR2` are always in characters."""
     name, data_type, char_length, precision, scale, nullable, default, identity, virtual, data_length, char_used = tuple(row)
     written = str(data_type).upper()
-    zoned = " WITH LOCAL TIME ZONE" if "WITH LOCAL TIME ZONE" in written else " WITH TIME ZONE" if "WITH TIME ZONE" in written else ""
-    kind = written.split("(", 1)[0] + zoned  # a local time zone's instants follow the session's zone, so no kind of column takes it
+    kind = re.sub(r"\(\d+\)", "", written)  # strip precision e.g. TIMESTAMP(6) WITH TIME ZONE -> TIMESTAMP WITH TIME ZONE
     text = kind in {"CHAR", "NCHAR", "VARCHAR2", "NVARCHAR2"}
     in_bytes = text and kind in {"CHAR", "VARCHAR2"} and char_used == "B"
     return DestColumn(

@@ -2,7 +2,9 @@ import json
 import socket
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Annotated
 
@@ -10,10 +12,12 @@ import httpx
 import pandas as pd
 import pyarrow as pa
 import pytest
+from pydantic import AfterValidator
 
-from fi_core import cli, io
+from fi_core import __version__, auth, cli, io
 from fi_core.auth import (
     KeyVaultEnviron,
+    assert_no_desktop,
     assert_outside_git_repo,
     desktop_opt_in_active,
     entra_token_provider,
@@ -25,8 +29,9 @@ from fi_core.auth import (
 )
 from fi_core.data import Agg, Dataset, Format, Provider, Row, arrow_schema
 from fi_core.data.layers import SnapshotLayer
+from fi_core.data.shadow import ShadowReport
 from fi_core.environments import KeyVaultConfig, merge, read, variables
-from fi_core.errors import ContractError
+from fi_core.errors import ContractError, ExitCode
 from fi_core.http import build_client, tls_context
 from fi_core.storage import Root
 from fi_core.testing import audit_no_io
@@ -254,3 +259,197 @@ def test_ficore_cli_status_and_doctor(tmp_path: Path, capsys: pytest.CaptureFixt
     out = capsys.readouterr().out
     assert "TLS trust store: OK" in out
     assert "Preflight: OK" in out
+
+
+def test_io_http_and_named_file_skip_sql_checks_load_many_uses_env_data_and_explain_sanitizes(tmp_path: Path) -> None:
+    (tmp_path / "raw").mkdir()
+    (tmp_path / "raw" / "scores.csv").write_text("item_id,score\nA,3.5\n", encoding="utf-8")
+    (tmp_path / "env_data").mkdir()
+    (tmp_path / "env_data" / "fixture.json").write_text(json.dumps({"as_of_date": "2026-12-10"}), encoding="utf-8")
+    (tmp_path / "env_data" / "scores.csv").write_text("item_id,score\nA,4.0\n", encoding="utf-8")
+    (tmp_path / "sql").mkdir()
+    (tmp_path / "sql" / "positions.sql").write_text("SELECT * FROM p WHERE dt = %(as_of_date)s", encoding="utf-8")
+    (tmp_path / "secrets").mkdir()
+    (tmp_path / "secrets" / ".env").write_text("API_KEY=from_dotenv\n", encoding="utf-8")
+
+    env_toml = tmp_path / "environments.toml"
+    env_toml.write_text(
+        "[environments.dev]\n"
+        'data = ["env_data"]\n'
+        '[environments.dev.sources.landing]\nkind = "file"\nroot = "raw"\n'
+        '[environments.dev.sources.api]\nkind = "http"\nurl = "https://user:pass@api.contoso.com/v1?sig=SECRET"\nheaders = { "X-Key" = "${API_KEY}" }\n'
+        '[environments.dev.sources.conn]\nkind = "mssql"\nconnection_string = "Server=sql.contoso.com;Database=wh;UID=u;PWD=SECRET"\n'
+        '[environments.sql_only.sources.conn]\nkind = "mssql"\nconnection_string = "Server=sql.contoso.com;Database=wh;UID=u;PWD=SECRET"\n',
+        encoding="utf-8",
+    )
+
+    # Named file source with colon in path never triggers SQL bind checks
+    named_file_ds = Dataset("scores_raw", Score, key=("item_id",), source="landing", query="scores.csv")
+    loaded = io.load(named_file_ds, environments="environments.toml", environment="dev", env_file="secrets/.env", base_dir=tmp_path)
+    assert loaded["score"].tolist() == [3.5]
+
+    # HTTP source with `:latest` in path does not raise SQL bind error; explain strips userinfo & query
+    http_ds = Dataset("api_scores", Score, key=("item_id",), source="api", query="/v1/scores:latest")
+    exp_http = io.explain(http_ds, environments="environments.toml", environment="dev", env_file="secrets/.env", base_dir=tmp_path)
+    assert exp_http.source_target == "https://api.contoso.com/v1"
+    assert exp_http.sql is None
+    assert exp_http.required_vars == {"API_KEY": True}
+
+    # connection_string target in explain uses _login.target() (never leaks PWD)
+    sql_ds = Dataset("pos_sql", Position, key=("portfolio_id", "item_id"), source="conn", query="sql/positions.sql")
+    exp_sql = io.explain(sql_ds, environments="environments.toml", environment="sql_only", base_dir=tmp_path)
+    assert exp_sql.source_target == "sql.contoso.com, database wh"
+    assert "SECRET" not in (exp_sql.source_target or "")
+    assert exp_sql.sql is not None
+    assert "%(as_of_date)s" in exp_sql.sql
+
+    # Relative .sql path resolved against base_dir triggers SQL bind check
+    with pytest.raises(ValueError, match="binds as_of_date: pass as_of="):
+        io.load(sql_ds, environments="environments.toml", environment="sql_only", base_dir=tmp_path)
+
+    # load_many derives as_of from environment.data and parses ISO date strings in scope
+    seen_dates: list[date] = []
+
+    def check_date(_frame: pd.DataFrame, as_of_date: date) -> None:
+        seen_dates.append(as_of_date)
+
+    env_scores = Dataset("scores", Score, key=("item_id",), source="api", query="/v1/scores", check=check_date)
+    many = io.load_many({"scores": env_scores}, environments=env_toml, environment="dev")
+    assert many["scores"]["score"].tolist() == [4.0]
+    assert seen_dates == [date(2026, 12, 10)]
+
+    seen_dates.clear()
+    io.load_many({"scores": env_scores}, environments=env_toml, environment="dev", scope={"as_of_date": "2026-12-11"})
+    assert seen_dates == [date(2026, 12, 11)]
+
+    # Plain file passed as data= is rejected
+    plain_file = tmp_path / "not_a_dir.csv"
+    plain_file.write_text("a\n1\n", encoding="utf-8")
+    with pytest.raises(FileNotFoundError, match="neither a folder nor a saved run"):
+        io.load(env_scores, data=plain_file)
+
+
+def test_io_compare_atol_rtol_cache_and_on_shadow(tmp_path: Path) -> None:
+    (tmp_path / "v1.csv").write_text("item_id,score\nA,100.0\n", encoding="utf-8")
+    (tmp_path / "v2.csv").write_text("item_id,score\nA,100.5\n", encoding="utf-8")
+    ds = Dataset("scores", Score, key=("item_id",), providers={"v1": Provider("file", tmp_path / "v1.csv"), "v2": Provider("file", tmp_path / "v2.csv")}, cacheable=True)
+
+    assert io.compare(ds, "v1", "v2", atol=0.5).ok
+    assert io.compare(ds, "v1", "v2", rtol=0.01).ok
+    assert not io.compare(ds, "v1", "v2", atol=0.1).ok
+
+    reports: list[ShadowReport] = []
+    env_toml = tmp_path / "env.toml"
+    env_toml.write_text('[environments.dev.providers]\nscores = { primary = "v1", shadow = "v2", atol = 1.0 }\n', encoding="utf-8")
+    df = io.load(ds, environments=env_toml, environment="dev", on_shadow=reports.append, deadline_s=30.0, fresh=True)
+    assert df["score"].tolist() == [100.0]
+    assert len(reports) == 1
+    assert reports[0].ok
+
+
+def test_auth_device_code_marker_assert_no_desktop_and_thread_safety(tmp_path: Path) -> None:
+    assert_no_desktop()
+    marker = tmp_path / "profile" / "desktop-auth.json"
+    write_opt_in_marker(client_id="cid", device_code=True, marker_path=marker)
+    assert read_opt_in_marker(marker) == {"client_id": "cid", "device_code": "true", "mode": "desktop"}
+
+    fetcher = _FakeFetcher(secrets={"s-1": "v1", "s-2": "v2"}, calls=[])
+    kv_env = KeyVaultEnviron({}, fetcher)
+    results: list[str] = []
+
+    def worker(key: str) -> None:
+        results.append(kv_env[key])
+
+    threads = [threading.Thread(target=worker, args=("S_1" if i % 2 == 0 else "S_2",)) for i in range(10)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(results) == ["v1"] * 5 + ["v2"] * 5
+    assert sorted(fetcher.calls) == ["s-1", "s-2"]
+
+
+def test_ficore_cli_version_check_no_desktop_doctor_json_and_errors(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(SystemExit) as exited:
+        cli.main(["--version"])
+    assert exited.value.code == 0
+    assert __version__ in capsys.readouterr().out
+
+    assert cli.main(["auth", "check-no-desktop"]) == int(ExitCode.OK)
+    assert "not installed" in capsys.readouterr().out
+
+    (tmp_path / ".env").write_text("FI_ENVIRONMENTS=environments.toml\nFI_ENVIRONMENT=dev\nCONTOSO_HOST=api.contoso.com\n", encoding="utf-8")
+    (tmp_path / "environments.toml").write_text(
+        '[environments.dev.sources.api]\nkind = "http"\nurl = "https://${CONTOSO_HOST}"\n'
+        '[environments.dev.destinations.orders]\nkind = "http"\nurl = "https://orders.contoso.com"\nheaders = { "X-Key" = "${ORDERS_KEY}" }\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FI_ENVIRONMENTS", raising=False)
+    monkeypatch.delenv("FI_ENVIRONMENT", raising=False)
+    monkeypatch.delenv("CONTOSO_HOST", raising=False)
+    monkeypatch.delenv("ORDERS_KEY", raising=False)
+
+    # Missing destination secret causes non-zero exit and reports .env + MISSING in JSON
+    code = cli.main(["doctor", "--json"])
+    assert code == int(ExitCode.ERROR)
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is False
+    assert report["variables"]["CONTOSO_HOST"] == ".env"
+    assert report["write_only_variables"]["ORDERS_KEY"] == "MISSING"
+    assert any("ORDERS_KEY" in issue for issue in report["preflight_issues"])
+
+    # With ORDERS_KEY in process env, doctor succeeds and reports env vs .env
+    monkeypatch.setenv("ORDERS_KEY", "ok-key")
+    assert cli.main(["doctor", "--json"]) == int(ExitCode.OK)
+    ok_report = json.loads(capsys.readouterr().out)
+    assert ok_report["ok"] is True
+    assert ok_report["write_only_variables"]["ORDERS_KEY"] == "env"
+
+    # Explicit missing --env-file returns clean error code without traceback
+    assert cli.main(["doctor", "--env-file", "does-not-exist.env", "--json"]) == int(ExitCode.ERROR)
+    err_report = json.loads(capsys.readouterr().out)
+    assert err_report["ok"] is False
+    assert "does-not-exist.env" in err_report["error"]
+
+
+def test_load_many_with_portfolios_none_returns_all_rows_and_load_arrow_patches_with_as_of_check(tmp_path: Path) -> None:
+    seen_dates: list[date] = []
+    calls = 0
+
+    def _upper(value: str) -> str:
+        nonlocal calls
+        calls += 1
+        return value.upper()
+
+    class Pos(Row):
+        portfolio_id: str
+        item_id: Annotated[str, AfterValidator(_upper)]
+
+    def _check(df: pd.DataFrame, as_of: date) -> None:
+        assert len(df) > 0
+        seen_dates.append(as_of)
+
+    positions = Dataset("positions", Pos, key=("portfolio_id", "item_id"), per="portfolio_id", source="db", query="SELECT 1", check=_check)
+    fixture = tmp_path / "fixture"
+    fixture.mkdir()
+    (fixture / "positions.csv").write_text("portfolio_id,item_id\nP1,a\nP2,b\n", encoding="utf-8")
+    patches = tmp_path / "patches"
+    patches.mkdir()
+    (patches / "positions.csv").write_text("portfolio_id,item_id\nP1,c\n", encoding="utf-8")
+
+    many = io.load_many({"positions": positions}, as_of="2026-12-01", data=fixture)
+    assert len(many["positions"]) == 2
+    assert seen_dates == [date(2026, 12, 1)]
+
+    calls = 0
+    seen_dates.clear()
+    table = io.load_arrow(positions, as_of="2026-12-01", data=fixture, patches=patches)
+    assert table.num_rows == 3
+    assert seen_dates == [date(2026, 12, 1), date(2026, 12, 1)]
+    assert calls == 3  # 2 initial rows + 1 patch row (no double AfterValidator)
+
+
+def test_module_installed_handles_missing_parent_namespace() -> None:
+    assert auth._module_installed("nonexistent_parent_xyz.child") is False  # noqa: SLF001 -- direct unit test for namespace guard
+    auth.assert_no_desktop()

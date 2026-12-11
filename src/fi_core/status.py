@@ -8,14 +8,17 @@ whole JSON in one `os.write`, since `/dev/termination-log` is a bind mount that 
 One rule: once `publishing` has been written, `side_effects` is `unknown` until the caller says what landed, so a run
 that dies while publishing is never retried as if it had written nothing."""
 
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from fi_core.errors import ExitCode, Outcome
+
+log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 2
 STATUS_PATH_ENV = "JOB_STATUS_PATH"
@@ -26,9 +29,26 @@ MAX_BYTES = 2048
 type Phase = Literal["started", "loaded", "publishing", "done"]
 type SideEffects = Literal["none", "partial", "committed", "unknown"]
 
+__all__ = ["MAX_BYTES", "SCHEMA_VERSION", "STATUS_PATH_ENV", "TERMINATION_LOG", "Phase", "SideEffects", "Status", "Tracker", "read_status", "status_path", "write_status"]
+
+
+def _fit_field(status: Status, field_name: str, text: str, max_bytes: int) -> tuple[Status, bool]:
+    stripped = status.model_copy(update={field_name: ""})
+    if len(stripped.model_dump_json().encode()) > max_bytes:
+        return stripped, False
+    low, high, best = 0, len(text), ""
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = f"{text[:middle]}..." if middle else ""
+        if len(status.model_copy(update={field_name: candidate}).model_dump_json().encode()) <= max_bytes:
+            best, low = candidate, middle + 1
+        else:
+            high = middle - 1
+    return status.model_copy(update={field_name: best}), True
+
 
 class Status(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(extra="forbid", frozen=True, validate_default=True, revalidate_instances="always", allow_inf_nan=False)
 
     schema_version: int = SCHEMA_VERSION
     framework: str
@@ -42,20 +62,36 @@ class Status(BaseModel):
     summary: str = ""
     recover_cmd: str | None = None
 
+    @field_validator("schema_version")
+    @classmethod
+    def _supported_version(cls, value: int) -> int:
+        if value != SCHEMA_VERSION:
+            msg = f"unsupported status schema_version {value}; expected {SCHEMA_VERSION}"
+            raise ValueError(msg)
+        return value
+
+    @model_validator(mode="after")
+    def _phase_outcome(self) -> Status:
+        if self.phase == "done":
+            if self.outcome is None or self.exit_code is None:
+                msg = "a 'done' Status must set both outcome and exit_code"
+                raise ValueError(msg)
+        elif self.outcome is not None or self.exit_code is not None:
+            msg = f"a {self.phase!r} Status must not set outcome or exit_code"
+            raise ValueError(msg)
+        return self
+
     def to_json(self, *, max_bytes: int = MAX_BYTES) -> str:
-        """Compact JSON, its `summary` cut short with `...` so the whole fits in `max_bytes` of UTF-8."""
+        """Compact JSON, its `summary` (and if needed `recover_cmd`) cut short with `...` so the whole fits in `max_bytes` of UTF-8."""
         text = self.model_dump_json()
         if len(text.encode()) <= max_bytes:
             return text
-        low, high, best = 0, len(self.summary), ""
-        while low <= high:
-            middle = (low + high) // 2
-            candidate = f"{self.summary[:middle]}..." if middle else ""
-            if len(self.model_copy(update={"summary": candidate}).model_dump_json().encode()) <= max_bytes:
-                best, low = candidate, middle + 1
-            else:
-                high = middle - 1
-        return self.model_copy(update={"summary": best}).model_dump_json()
+        fitted, ok = _fit_field(self, "summary", self.summary, max_bytes)
+        if ok:
+            return fitted.model_dump_json()
+        if fitted.recover_cmd is not None:
+            fitted, _ = _fit_field(fitted, "recover_cmd", fitted.recover_cmd, max_bytes)
+        return fitted.model_dump_json()
 
 
 def status_path(path: Path | None = None) -> Path | None:
@@ -72,9 +108,12 @@ def write_status(status: Status, *, path: Path | None = None) -> bool:
     target = status_path(path)
     if target is None:
         return False
-    encoded = (status.to_json() + "\n").encode()
+    encoded = (status.to_json(max_bytes=MAX_BYTES - 1) + "\n").encode()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
     try:
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        if target != TERMINATION_LOG:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(target, flags, 0o644)
     except OSError:
         return False
     try:
@@ -113,7 +152,7 @@ class Tracker:
         return self._write("loaded")
 
     def publishing(self) -> Status:
-        if self.side_effects == "none":
+        if self.side_effects != "partial":
             self.side_effects = "unknown"
         return self._write("publishing")
 
@@ -139,5 +178,7 @@ class Tracker:
             summary=summary,
             recover_cmd=self.recover_cmd,
         )
-        write_status(self.status, path=self.path)
+        target = status_path(self.path)
+        if target is not None and not write_status(self.status, path=target):
+            log.warning("could not write status to %s", target, extra={"phase": phase, "job": self.job})
         return self.status

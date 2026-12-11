@@ -22,7 +22,7 @@ import io
 import json
 import string
 from collections.abc import Generator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -33,6 +33,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.fs as pafs
 from pydantic import ConfigDict
 
 from fi_core import _arrow
@@ -42,13 +43,17 @@ from fi_core.data.row import Row, arrow_schema, columns
 from fi_core.data.source import Bind, SourceConfig
 from fi_core.data.table import DestColumn, TableSpec, Within
 from fi_core.errors import InvalidData, NotReady
-from fi_core.storage import Root
+from fi_core.storage import Root, held
 
 type CredentialKind = Literal["cli", "workload_identity"]
 SUFFIXES = (".parquet", ".csv", ".json", ".jsonl")
 """What a file source reads."""
 DATED_BINDS = frozenset({"as_of_date", "interval_start", "interval_end", "start", "end"})
 """Binds that date a path: a missing file whose path names one is a feed that has not landed (`NotReady`)."""
+_ADLS_SCHEMES = ("abfs://", "abfss://")
+_TABLE_LOCK_WAIT_S = 10.0
+
+__all__ = ["DATED_BINDS", "SUFFIXES", "CredentialKind", "FileConfig", "FileSource", "ParquetDestination", "ParquetTable", "ParquetWriter", "read_file", "write_file"]
 
 
 class FileConfig(SourceConfig):
@@ -60,6 +65,31 @@ class FileConfig(SourceConfig):
     """How a root on Azure Data Lake signs in: `cli`, as `az login` did, or `workload_identity` in an AKS pod."""
 
 
+def _format_path(template: str, binds: Mapping[str, Bind]) -> str:
+    """Fill `{bind}` (and `{bind:spec}`) safely without attribute traversal, tuple binds, or Windows-illegal colons."""
+    out: list[str] = []
+    for literal, name, spec, conversion in string.Formatter().parse(template):
+        out.append(literal)
+        if name is None:
+            continue
+        if conversion is not None or name not in binds:
+            msg = f"{template} names {{{name}}}, and its binds are {sorted(binds) or 'none'}"
+            raise LookupError(msg)
+        value = binds[name]
+        if isinstance(value, tuple):
+            msg = f"{template}: {{{name}}} is a list, which cannot fill part of a file path"
+            raise TypeError(msg)
+        if spec is not None and spec != "":
+            out.append(format(value, spec))
+        elif isinstance(value, datetime):
+            out.append(value.isoformat().replace(":", "-"))
+        elif isinstance(value, date):
+            out.append(value.isoformat())
+        else:
+            out.append(str(value))
+    return "".join(out)
+
+
 @dataclass(frozen=True)
 class FileSource:
     root: str | None = None
@@ -69,7 +99,7 @@ class FileSource:
         if isinstance(query, Http):
             msg = f"a file source reads a path, not {query!r}"
             raise TypeError(msg)
-        file = self.locate(query.format(**binds) if "{" in query else query)
+        file = self.locate(_format_path(query, binds) if "{" in query else query)
         try:
             return read_file(file)
         except OSError as error:
@@ -85,7 +115,7 @@ class FileSource:
         if self.root is not None and "://" not in path and not Path(path).is_absolute():
             base, _, options = self.root.partition("?")
             path = f"{base.rstrip('/')}/{path}" + (f"?{options}" if options else "")
-        if self.credential_kind is not None and "://" in path and "credential_kind=" not in path:
+        if self.credential_kind is not None and path.lower().startswith(_ADLS_SCHEMES) and "credential_kind=" not in path:
             path += f"{'&' if '?' in path else '?'}credential_kind={self.credential_kind}"
         return Root.at(path)
 
@@ -100,12 +130,28 @@ def read_file(file: Root) -> pa.Table:
         return file.read_arrow_table()
     data = file.read_bytes()
     if name.endswith(".csv"):
-        text = pd.read_csv(io.BytesIO(data), dtype="str", keep_default_na=False, na_values=[""])
+        try:
+            text = pd.read_csv(io.BytesIO(data), dtype="str", keep_default_na=False, na_values=[""], encoding="utf-8-sig")
+        except (pd.errors.EmptyDataError, pd.errors.ParserError, UnicodeDecodeError) as error:
+            msg = f"{file.location}: could not read CSV: {error}"
+            raise InvalidData(msg) from error
         return pa.table({str(column): pa.array(text[column], type=pa.string(), from_pandas=True) for column in text.columns})
     if name.endswith(".jsonl"):
-        return _records([json.loads(line, parse_float=Decimal) for line in data.decode().splitlines() if line.strip()], file)
+        try:
+            decoded = data.decode("utf-8-sig")
+            rows = [json.loads(line, parse_float=Decimal) for line in decoded.splitlines() if line.strip()]
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            msg = f"{file.location}: invalid JSONL: {error}"
+            raise InvalidData(msg) from error
+        return _records(rows, file)
     if name.endswith(".json"):
-        return _records(json.loads(data, parse_float=Decimal), file)
+        try:
+            decoded = data.decode("utf-8-sig")
+            parsed = json.loads(decoded, parse_float=Decimal)
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            msg = f"{file.location}: invalid JSON: {error}"
+            raise InvalidData(msg) from error
+        return _records(parsed, file)
     msg = f"{file.location}: a file source reads {', '.join(SUFFIXES)}"
     raise ValueError(msg)
 
@@ -113,7 +159,7 @@ def read_file(file: Root) -> pa.Table:
 def _records(found: object, file: Root) -> pa.Table:
     if not isinstance(found, list) or not all(isinstance(record, dict) for record in found):
         msg = f"{file.location} is not a list of records"
-        raise ValueError(msg)
+        raise InvalidData(msg)
     return records_table(cast("list[dict[str, object]]", found), what=file.location)
 
 
@@ -206,6 +252,19 @@ def _excel(value: object, zone: ZoneInfo | None) -> object:
     return value
 
 
+def _check_bound_tz(column: str, value: object, kind: pa.DataType) -> None:
+    if pa.types.is_timestamp(kind) and kind.tz is not None and isinstance(value, datetime) and value.tzinfo is None:
+        msg = f"{column}: {value} is naive, and a tz-aware timestamp ({kind.tz}) is needed: give it a zone"
+        raise ValueError(msg)
+
+
+def _align(table: pa.Table, schema: pa.Schema) -> pa.Table:
+    """Reorder columns to match `schema` when the column set matches, then cast to `schema`."""
+    if len(table.column_names) == len(schema.names) and set(table.column_names) == set(schema.names):
+        table = table.select(schema.names)
+    return table.cast(schema)
+
+
 @dataclass(frozen=True)
 class ParquetTable:
     """One table as one Parquet file that always has exactly `schema`: a dev stand-in for a SQL table. Rows are
@@ -228,16 +287,32 @@ class ParquetTable:
     def read(self) -> pa.Table:
         """The table, cast to its schema: the cast is the drift check, so a file that no longer matches its row fails
         here."""
-        return self._stored().cast(self.schema) if self._exists() else self.schema.empty_table()
+        return _align(self._stored(), self.schema) if self._exists() else self.schema.empty_table()
 
     def locked(self, **equals: object) -> pa.Table:
         table = self.read()
         for column, value in equals.items():
-            table = table.filter(_arrow.fill_null(_arrow.equal(_plain(table[column]), pa.scalar(value, _plain_type(self.schema.field(column).type))), value=False))
+            kind = _plain_type(self.schema.field(column).type)
+            if value is None:
+                mask = _arrow.is_null(table[column])
+            else:
+                _check_bound_tz(column, value, kind)
+                mask = _arrow.fill_null(_arrow.equal(_plain(table[column]), pa.scalar(value, kind)), value=False)
+            table = table.filter(mask)
         return table
 
     def delete(self, *, within: Within | None = None, matching: pa.Table | None = None) -> int:
+        if within is not None:
+            kind = self.schema.field(within.column).type
+            _check_bound_tz(within.column, within.start, kind)
+            _check_bound_tz(within.column, within.end, kind)
+        if matching is not None and not len(matching):
+            return 0
+        if not self._exists():
+            return 0
         table = self.read()
+        if not len(table):
+            return 0
         doomed: _arrow.Values = pa.chunked_array([pa.array(np.ones(len(table), dtype=bool))])
         if within is not None:
             kind = self.schema.field(within.column).type
@@ -246,23 +321,39 @@ class ParquetTable:
         if matching is not None:
             doomed = _arrow.and_(doomed, _matches(table, matching, matching.column_names))
         kept = table.filter(_arrow.invert(doomed))
+        deleted = len(table) - len(kept)
+        if deleted == 0:
+            return 0
         self._write(kept)
-        return len(table) - len(kept)
+        return deleted
 
     def upsert(self, rows: pa.Table) -> int:
-        table, rows = self.read(), rows.cast(self.schema)
-        self._write(pa.concat_tables([table.filter(_arrow.invert(_matches(table, rows, self._key("upsert")))), rows]))
-        return len(rows)
+        key = self._key("upsert")
+        casted = _align(rows, self.schema)
+        if not len(casted):
+            return 0
+        table = self.read()
+        self._write(pa.concat_tables([table.filter(_arrow.invert(_matches(table, casted, key))), casted]))
+        return len(casted)
 
     def insert_new(self, rows: pa.Table) -> int:
-        table, rows = self.read(), rows.cast(self.schema)
-        new = rows.filter(_arrow.invert(_matches(rows, table, self._key("insert_new"))))
+        key = self._key("insert_new")
+        casted = _align(rows, self.schema)
+        if not len(casted):
+            return 0
+        table = self.read()
+        new = casted.filter(_arrow.invert(_matches(casted, table, key)))
+        if not len(new):
+            return 0
         self._write(pa.concat_tables([table, new]))
         return len(new)
 
     def insert(self, rows: pa.Table) -> int:
-        self._write(pa.concat_tables([self.read(), rows.cast(self.schema)]))
-        return len(rows)
+        casted = _align(rows, self.schema)
+        if not len(casted):
+            return 0
+        self._write(pa.concat_tables([self.read(), casted]))
+        return len(casted)
 
     def _key(self, operation: str) -> tuple[str, ...]:
         if not self.key:
@@ -302,20 +393,54 @@ def _matches(table: pa.Table, other: pa.Table, on: Sequence[str]) -> pa.ChunkedA
     return pa.chunked_array([pa.array(np.isin(np.arange(len(table)), hits.to_numpy()))])
 
 
+def _check_table_name(name: str) -> str:
+    if not name or not name.strip() or "/" in name or "\\" in name or ".." in name or name in {".", ".."} or "\x00" in name:
+        msg = f"parquet table name {name!r} must be a plain file name without path separators or '..'"
+        raise ValueError(msg)
+    return name
+
+
+def _cleanup_empty_locks(folder: Root) -> None:
+    if isinstance(folder.fs, pafs.LocalFileSystem):
+        with suppress(OSError):
+            Path((folder / ".locks").path).rmdir()
+
+
 @dataclass
 class ParquetWriter:
     """One write over a folder of `ParquetTable`s, `NAME.parquet`: nothing lands until `commit`."""
 
     folder: Root
     _staged: dict[str, tuple[Root, pa.Table]] = field(default_factory=dict)
+    _locks: ExitStack | None = field(default=None, repr=False)
+    _locked_names: set[str] = field(default_factory=set, repr=False)
 
     def table(self, name: str, row: type[Row], key: Sequence[str] = ()) -> ParquetTable:
-        return ParquetTable(self.folder / f"{name}.parquet", arrow_schema(row), tuple(key), staged=self._staged)
+        safe = _check_table_name(name)
+        if self._locks is not None and safe not in self._locked_names:
+            self._locks.enter_context(held(self.folder / ".locks" / f"{safe}.lock", wait_s=_TABLE_LOCK_WAIT_S))
+            self._locked_names.add(safe)
+        return ParquetTable(self.folder / f"{safe}.parquet", arrow_schema(row), tuple(key), staged=self._staged)
 
     def commit(self) -> None:
-        for file, table in self._staged.values():
-            file.write_arrow_table(table)
-        self._staged.clear()
+        if not self._staged:
+            return
+        if self._locks is not None:
+            for file, table in self._staged.values():
+                file.write_arrow_table(table)
+            self._staged.clear()
+            return
+        pending = list(self._staged.values())
+        names = sorted({file.name.removesuffix(".parquet") for file, _ in pending})
+        try:
+            with ExitStack() as stack:
+                for name in names:
+                    stack.enter_context(held(self.folder / ".locks" / f"{name}.lock", wait_s=_TABLE_LOCK_WAIT_S))
+                for file, table in pending:
+                    file.write_arrow_table(table)
+            self._staged.clear()
+        finally:
+            _cleanup_empty_locks(self.folder)
 
 
 @dataclass(frozen=True)
@@ -326,4 +451,8 @@ class ParquetDestination:
 
     @contextmanager
     def writing(self) -> Generator[ParquetWriter]:
-        yield ParquetWriter(self.folder)
+        try:
+            with ExitStack() as stack:
+                yield ParquetWriter(self.folder, _locks=stack)
+        finally:
+            _cleanup_empty_locks(self.folder)

@@ -84,3 +84,26 @@ def test_notes_added_on_the_way_up_survive_a_pickle() -> None:
 
     assert copy.__notes__ == ["while loading dataset 'prices'"]
     assert copy.reasons == ("x",)
+
+
+def test_exit_code_of_rejects_booleans_and_unknown_ints() -> None:
+    class BoolFalseError(Exception):
+        exit_code = False
+
+    class BoolTrueError(Exception):
+        exit_code = True
+
+    class UnknownIntError(Exception):
+        exit_code = 99
+
+    class RawValidError(Exception):
+        exit_code = 3
+
+    class ExplicitEnumError(Exception):
+        exit_code = ExitCode.USAGE
+
+    assert ExitCode.of(BoolFalseError("x")) is ExitCode.ERROR
+    assert ExitCode.of(BoolTrueError("x")) is ExitCode.ERROR
+    assert ExitCode.of(UnknownIntError("x")) is ExitCode.ERROR
+    assert ExitCode.of(RawValidError("x")) is ExitCode.NOT_READY
+    assert ExitCode.of(ExplicitEnumError("x")) is ExitCode.USAGE

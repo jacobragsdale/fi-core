@@ -8,10 +8,12 @@ them. Each dataset is answered by the first layer that has it, else by its sourc
 
 A layer answers a dataset whole; its needs are not computed. On top, `Patches` change rows by key as each dataset
 lands, so what depends on it sees it patched: `NAME.csv` or `NAME.parquet` upserts (a matching row takes the file's
-columns and keeps its others; a new key is appended, null where the file has no column), and `NAME.delete.csv` lists
-keys to delete. A patched frame is validated again, always as `fail`."""
+columns and keeps its others; a new key is appended, null where the file has no column), and `NAME.delete.csv` or
+`NAME.delete.parquet` lists keys to delete. Patched values are validated strictly (always as `fail`), and `empty_rule`
+and `check` are re-checked once patches land."""
 
 import json
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
@@ -20,17 +22,27 @@ from typing import Protocol
 
 import pandas as pd
 import pyarrow as pa
+import pyarrow.fs as pafs
 from pydantic import BaseModel, ConfigDict
 
-from fi_core.data.dataset import Dataset, Part
-from fi_core.data.row import arrow_schema, conform, convert_column, frame
+from fi_core.data.dataset import Dataset, Part, TablePart
+from fi_core.data.row import columns, convert_column, empty_table, frame, table_from_conformed, table_from_records
+from fi_core.data.source import TooManyRowsError
 from fi_core.errors import InvalidData
 from fi_core.files import read_file
 from fi_core.storage import Root
 
+__all__ = ["FOLDER_SUFFIXES", "Fetch", "FolderLayer", "Layer", "Patched", "Patches", "SnapshotLayer", "TableFetch", "answering", "first_date"]
+
 type Fetch = Callable[[Dataset], Part]
 """Reads a dataset from a file through the run's loader, so it is validated and recorded as any load is."""
+type TableFetch = Callable[[Dataset], TablePart]
+"""Arrow-native `Fetch` used by `Loader.load_arrow` and `load_all`."""
 FOLDER_SUFFIXES = (".parquet", ".csv", ".jsonl", ".json")
+
+
+def _no_drops() -> pd.DataFrame:
+    return pd.DataFrame({"reason": pd.Series([], dtype="str")})
 
 
 class Layer(Protocol):
@@ -46,6 +58,15 @@ class Layer(Protocol):
     def as_of_date(self) -> date | None:
         """The date its data is of, which a run takes unless it is given one; None where it does not say."""
         ...
+
+
+def _read_remote(file: Root, dataset: Dataset) -> pa.Table:
+    raw = read_file(file)
+    if dataset.max_rows is not None and raw.num_rows > dataset.max_rows:
+        raise TooManyRowsError(file.location, dataset.max_rows)
+    while any(pa.types.is_struct(item.type) for item in raw.schema):
+        raw = raw.flatten()
+    return raw
 
 
 def _date_in(file: Root) -> date:
@@ -71,12 +92,26 @@ class FolderLayer:
     def answers(self, dataset: Dataset) -> bool:
         return self.file(dataset) is not None
 
+    def read_table(self, dataset: Dataset, fetch: TableFetch, *, portfolios: Sequence[str] | None = None, as_of_date: date | None = None) -> TablePart:  # noqa: ARG002 -- folder files are validated whole before slicing
+        file = self.file(dataset)
+        if file is None:
+            msg = f"{self.root.location} has no file for {dataset.name}"
+            raise FileNotFoundError(msg)
+        if not isinstance(file.fs, pafs.LocalFileSystem):
+            raw = _read_remote(file, dataset)
+            resolved_date = as_of_date if as_of_date is not None else self.as_of_date()
+            return dataset.finish_table([dataset.validate_table(raw)], resolved_date)
+        return fetch(dataset.file(Path(file.location)))
+
     def read(self, dataset: Dataset, fetch: Fetch, *, portfolios: Sequence[str] | None = None) -> Part:  # noqa: ARG002 -- folder files are validated whole before slicing
         file = self.file(dataset)
         if file is None:
             msg = f"{self.root.location} has no file for {dataset.name}"
             raise FileNotFoundError(msg)
-        return fetch(dataset.file(file.location if "://" in file.location else Path(file.location)))
+        if not isinstance(file.fs, pafs.LocalFileSystem):
+            table, dropped = dataset.finish_table([dataset.validate_table(_read_remote(file, dataset))], self.as_of_date())
+            return frame(table), dropped
+        return fetch(dataset.file(Path(file.location)))
 
     def as_of_date(self) -> date | None:
         file = self.root / "fixture.json"
@@ -94,21 +129,24 @@ class SnapshotLayer:
     def answers(self, dataset: Dataset) -> bool:
         return (self.root / "inputs" / f"{dataset.name}.parquet").exists()
 
-    def read(self, dataset: Dataset, fetch: Fetch, *, portfolios: Sequence[str] | None = None) -> Part:  # noqa: ARG002 -- a snapshot is read as saved, not fetched
+    def read_table(self, dataset: Dataset, fetch: TableFetch, *, portfolios: Sequence[str] | None = None, as_of_date: date | None = None) -> TablePart:  # noqa: ARG002 -- a snapshot is read as saved, not fetched
         file = self.root / "inputs" / f"{dataset.name}.parquet"
         filters: list[tuple[str, str, object]] | None = None
         if dataset.per is not None and portfolios is not None:
             if not portfolios:
-                return dataset.saved(pa.Table.from_arrays([pa.array([], field.type) for field in arrow_schema(dataset.row)], schema=arrow_schema(dataset.row))), pd.DataFrame(
-                    {"reason": pd.Series([], dtype="str")}
-                )
-            filters = [(dataset.per, "in", list(portfolios))]
+                return empty_table(dataset.row), _no_drops()
+            coerced = convert_column(dataset.row, dataset.per, pa.array(list(portfolios)), name=f"{file.location}: {dataset.name}").to_pylist()
+            filters = [(dataset.per, "in", coerced)]
         try:
-            rows = dataset.saved(file.read_arrow_table(filters=filters))
+            table = dataset.saved_table(file.read_arrow_table(filters=filters))
         except ValueError as error:
             error.add_note(f"while reading {file.location}")
             raise
-        return rows, pd.DataFrame({"reason": pd.Series([], dtype="str")})
+        return table, _no_drops()
+
+    def read(self, dataset: Dataset, fetch: Fetch, *, portfolios: Sequence[str] | None = None) -> Part:  # noqa: ARG002 -- a snapshot is read as saved, not fetched
+        table, dropped = self.read_table(dataset, lambda d: (empty_table(d.row), _no_drops()), portfolios=portfolios)
+        return frame(table), dropped
 
     def as_of_date(self) -> date | None:
         return _date_in(self.root / "run.json")
@@ -127,11 +165,12 @@ class Patched(BaseModel):
 
 @dataclass(frozen=True)
 class Patches:
-    """Patch folders, applied in order as each dataset lands."""
+    """Patch folders, applied in order as each dataset lands. Thread-safe across concurrent dataset loads."""
 
     folders: Sequence[Root]
     applied: list[Patched] = field(default_factory=list)
     """What applied, filled as datasets land."""
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def check(self, names: Sequence[str]) -> None:
         """Refuse a patch file that names no dataset the run reads: a misspelled file would otherwise patch nothing."""
@@ -145,38 +184,65 @@ class Patches:
                     msg = f"patch {file.location} names no dataset the run reads: they are {sorted(names)}"
                     raise LookupError(msg)
 
-    def apply(self, dataset: Dataset, rows: pd.DataFrame) -> pd.DataFrame:
-        """`rows` with every patch of `dataset` applied, in folder order, and validated again, always as `fail`."""
+    def _folder_files(self, dataset: Dataset) -> list[tuple[Root, Root | None, Root | None]]:
+        found: list[tuple[Root, Root | None, Root | None]] = []
         for folder in self.folders:
             upserts = next((file for suffix in (".parquet", ".csv") if (file := folder / f"{dataset.name}{suffix}").exists()), None)
-            deletes = folder / f"{dataset.name}.delete.csv"
-            if upserts is None and not deletes.exists():
-                continue
-            records = conform(rows, dataset.row, name=dataset.name)[0].to_pylist()
+            deletes = next((file for suffix in (".delete.parquet", ".delete.csv") if (file := folder / f"{dataset.name}{suffix}").exists()), None)
+            if upserts is not None or deletes is not None:
+                found.append((folder, upserts, deletes))
+        return found
+
+    def apply_table(self, dataset: Dataset, table: pa.Table, *, as_of_date: date | None = None) -> pa.Table:
+        """Arrow-native patch application: validates patch columns (including key rules) without re-running
+        `AfterValidator` on untouched rows, then re-checks `dataset.empty_rule` and `dataset.check`."""
+        matches = self._folder_files(dataset)
+        if not matches:
+            return table
+        records = table.to_pylist()
+        entries: list[Patched] = []
+        for folder, upserts, deletes in matches:
             upserted = deleted = 0
-            if upserts is not None:
-                records, upserted = _upsert(dataset, records, read_file(upserts), where=upserts.location)
-            if deletes.exists():
-                records, deleted = _delete(dataset, records, read_file(deletes), where=deletes.location)
-            loose = pa.schema([item.with_nullable(nullable=True) for item in arrow_schema(dataset.row)])
             try:
-                rows = frame(conform(pa.Table.from_pylist(records, schema=loose), dataset.row, name=dataset.name, key=dataset.key)[0])
+                if upserts is not None:
+                    records, upserted = _upsert(dataset, records, read_file(upserts), where=upserts.location)
+                if deletes is not None:
+                    records, deleted = _delete(dataset, records, read_file(deletes), where=deletes.location)
             except InvalidData as error:
                 error.add_note(f"while patching {dataset.name} from {folder.location}")
                 raise
-            self.applied.append(Patched(folder=folder.location, dataset=dataset.name, upserted=upserted, deleted=deleted))
-        return rows
+            entries.append(Patched(folder=folder.location, dataset=dataset.name, upserted=upserted, deleted=deleted))
+        patched = table_from_records(records, dataset.row)
+        dataset.check_table_rules(patched, as_of_date)
+        with self._lock:
+            self.applied.extend(entries)
+        return patched
+
+    def apply(self, dataset: Dataset, rows: pd.DataFrame, *, as_of_date: date | None = None) -> pd.DataFrame:
+        """`rows` with every patch of `dataset` applied, in folder order, validated strictly, and `empty_rule`/`check`
+        re-checked."""
+        if not self._folder_files(dataset):
+            return rows
+        table = table_from_conformed(rows, dataset.row, name=dataset.name)
+        return frame(self.apply_table(dataset, table, as_of_date=as_of_date))
 
 
 def _typed(dataset: Dataset, patch: pa.Table, *, where: str) -> dict[str, list[object]]:
-    """A patch's columns, typed by the row, so its `"5"` matches a frame's `5`."""
+    """A patch's columns, typed and validated by the row (including rules on keys and values), rejecting null keys."""
     if unknown := sorted(set(patch.column_names) - set(dataset.row.model_fields)):
         msg = f"{where}: {dataset.name} has no columns {unknown}: a patch sets columns of its row alone"
         raise InvalidData(msg)
     if missing := [column for column in dataset.key if column not in patch.column_names]:
         msg = f"{where}: a patch of {dataset.name} needs its key columns, and {missing} is missing"
         raise InvalidData(msg)
-    return {column: convert_column(dataset.row, column, patch.column(column), name=f"{where}: {dataset.name}").to_pylist() for column in patch.column_names}
+    typed: dict[str, list[object]] = {
+        str(column): list(convert_column(dataset.row, column, patch.column(column), name=f"{where}: {dataset.name}", check_rules=True).to_pylist()) for column in patch.column_names
+    }
+    for key_column in dataset.key:
+        if any(value is None for value in typed[key_column]):
+            msg = f"{where}: patch for {dataset.name} has null in key column {key_column!r}"
+            raise InvalidData(msg)
+    return typed
 
 
 def _key(record: Mapping[str, object], dataset: Dataset) -> tuple[object, ...]:
@@ -188,19 +254,27 @@ def _upsert(dataset: Dataset, records: list[dict[str, object]], patch: pa.Table,
         msg = f"{where}: {dataset.name} has no key, so a patch cannot match its rows"
         raise InvalidData(msg)
     values = _typed(dataset, patch, where=where)
+    missing_non_null = [col.name for col in columns(dataset.row) if not col.nullable and col.name not in values]
     position = {_key(record, dataset): i for i, record in enumerate(records)}
     for j in range(patch.num_rows):
         change = {column: found[j] for column, found in values.items()}
-        if (i := position.get(_key(change, dataset))) is not None:
+        key_val = _key(change, dataset)
+        if (i := position.get(key_val)) is not None:
             records[i] = records[i] | change
         else:
-            position[_key(change, dataset)] = len(records)
+            if missing_non_null:
+                msg = f"{where}: new row for {dataset.name} at key {key_val!r} is missing non-nullable columns {missing_non_null}"
+                raise InvalidData(msg)
+            position[key_val] = len(records)
             records.append(dict.fromkeys(dataset.row.model_fields) | change)
     return records, int(patch.num_rows)
 
 
 def _delete(dataset: Dataset, records: list[dict[str, object]], patch: pa.Table, *, where: str) -> tuple[list[dict[str, object]], int]:
-    values = _typed(dataset, patch.select([column for column in dataset.key if column in patch.column_names]) if dataset.key else patch, where=where)
+    if not dataset.key:
+        msg = f"{where}: {dataset.name} has no key, so a patch cannot match its rows"
+        raise InvalidData(msg)
+    values = _typed(dataset, patch.select([column for column in dataset.key if column in patch.column_names]), where=where)
     doomed = {tuple(values[column][j] for column in dataset.key) for j in range(patch.num_rows)}
     kept = [record for record in records if _key(record, dataset) not in doomed]
     return kept, len(records) - len(kept)

@@ -4,7 +4,7 @@
 **The client.** `open_client` sets a deadline on every call, logs each call as an `http` record (`method`, `url`,
 `status`, `ms`), and raises `httpx.HTTPStatusError` on any 4xx or 5xx reply, with the server's reply as a note. Its
 transport retries only a connection that failed to open (`retries=3`), which is safe for a POST. A source's client
-retries nothing (`fi_core.environments` gives it `httpx.HTTPTransport()`): the loader's is the one retry loop.
+retries nothing (`fi_core.environments` gives it `retries=0`): the loader's is the one retry loop.
 
 **Reading.** `HttpSource` never retries a read: it classifies each failure and the loader retries, within its deadline.
 
@@ -29,11 +29,15 @@ them.
 It retries a failed call only when told the endpoint is `idempotent`; otherwise a write that may have landed is never
 sent twice."""
 
+import ipaddress
 import json
 import logging
+import math
 import ssl
 import string
 import time
+import urllib.parse
+import urllib.request
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import KW_ONLY, dataclass, replace
@@ -63,6 +67,8 @@ SIGN_IN_STATUS = frozenset({401, 403})
 _START = "fi_core_start"
 _REPLY_CHARS = 2000
 
+__all__ = ["SIGN_IN_STATUS", "TRANSIENT_STATUS", "HttpConfig", "HttpPoster", "HttpSource", "backoff", "build_client", "open_client", "retry_after", "tls_context"]
+
 
 class HttpConfig(SourceConfig):
     model_config = ConfigDict(extra="forbid")
@@ -80,11 +86,65 @@ def tls_context() -> truststore.SSLContext:
     return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
 
+def _is_ipv4(host: str) -> bool:
+    candidate = host.split("/", 1)[0].split(":", 1)[0]
+    try:
+        ipaddress.IPv4Address(candidate)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_ipv6(host: str) -> bool:
+    candidate = host.split("/", 1)[0]
+    try:
+        ipaddress.IPv6Address(candidate)
+    except ValueError:
+        return False
+    return True
+
+
+def _env_proxy_mounts(ctx: truststore.SSLContext, *, retries: int) -> dict[str, httpx.BaseTransport | None]:
+    """Proxy mounts derived from `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` for custom retry transports."""
+    proxy_info = urllib.request.getproxies()
+    no_hosts = [item.strip() for item in proxy_info.get("no", "").split(",") if item.strip()]
+    if "*" in no_hosts:
+        return {}
+    mounts: dict[str, httpx.BaseTransport | None] = {}
+    for scheme in ("http", "https", "all"):
+        if (raw := proxy_info.get(scheme)) is not None and raw:
+            proxy_url = raw if "://" in raw else f"http://{raw}"
+            proxy: httpx.Proxy | str = httpx.Proxy(proxy_url, ssl_context=ctx) if proxy_url.lower().startswith("https://") else proxy_url
+            mounts[f"{scheme}://"] = httpx.HTTPTransport(retries=retries, verify=ctx, proxy=proxy)
+    for host in no_hosts:
+        if "://" in host:
+            mounts[host] = None
+        elif _is_ipv4(host) or host.lower() == "localhost" or host.startswith("["):
+            mounts[f"all://{host}"] = None
+        elif _is_ipv6(host):
+            mounts[f"all://[{host}]"] = None
+        else:
+            mounts[f"all://*{host}"] = None
+    return mounts
+
+
 def build_client(
-    base_url: str, *, headers: Mapping[str, str] | None = None, timeout_s: float = 120.0, transport: httpx.BaseTransport | None = None, token_provider: Callable[[], str] | None = None
+    base_url: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+    timeout_s: float = 120.0,
+    retries: int = 3,
+    transport: httpx.BaseTransport | None = None,
+    token_provider: Callable[[], str] | None = None,
+    redact_url_path: bool = False,
 ) -> httpx.Client:
-    """A client under `base_url` with a deadline on every call, OS trust store TLS, optional per-request bearer token
-    hook, logging and status checks. `transport` replaces the default transport (such as `httpx.MockTransport` in tests)."""
+    """A client under `base_url` with a deadline on every call, OS trust store TLS, corporate proxy support, optional
+    per-request bearer token hook, logging and status checks. `transport` replaces the default transport (such as
+    `httpx.MockTransport` in tests). Set `redact_url_path=True` for URLs whose path embeds a secret token (such as a
+    webhook URL), so logs record only scheme and host."""
+    if isinstance(retries, bool) or retries < 0:
+        msg = f"retries must be a non-negative integer, got {retries!r}"
+        raise ValueError(msg)
     request_hooks: list[Callable[[httpx.Request], None]] = [_start]
     if token_provider is not None:
 
@@ -92,21 +152,33 @@ def build_client(
             request.headers["Authorization"] = f"Bearer {token_provider()}"
 
         request_hooks.append(_attach_token)
+    response_hook = _check_redacted if redact_url_path else _check
+    if transport is not None:
+        return httpx.Client(base_url=base_url, headers=dict(headers or {}), timeout=timeout_s, transport=transport, event_hooks={"request": request_hooks, "response": [response_hook]})
+    ctx = tls_context()
     return httpx.Client(
         base_url=base_url,
         headers=dict(headers or {}),
         timeout=timeout_s,
-        transport=transport if transport is not None else httpx.HTTPTransport(retries=3, verify=tls_context()),
-        event_hooks={"request": request_hooks, "response": [_check]},
+        transport=httpx.HTTPTransport(retries=retries, verify=ctx),
+        mounts=_env_proxy_mounts(ctx, retries=retries),
+        event_hooks={"request": request_hooks, "response": [response_hook]},
     )
 
 
 @contextmanager
 def open_client(
-    base_url: str, *, headers: Mapping[str, str] | None = None, timeout_s: float = 120.0, transport: httpx.BaseTransport | None = None, token_provider: Callable[[], str] | None = None
+    base_url: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+    timeout_s: float = 120.0,
+    retries: int = 3,
+    transport: httpx.BaseTransport | None = None,
+    token_provider: Callable[[], str] | None = None,
+    redact_url_path: bool = False,
 ) -> Generator[httpx.Client]:
     """`build_client`, closed when the block ends."""
-    with build_client(base_url, headers=headers, timeout_s=timeout_s, transport=transport, token_provider=token_provider) as client:
+    with build_client(base_url, headers=headers, timeout_s=timeout_s, retries=retries, transport=transport, token_provider=token_provider, redact_url_path=redact_url_path) as client:
         yield client
 
 
@@ -114,15 +186,28 @@ def _start(request: httpx.Request) -> None:
     request.extensions[_START] = time.perf_counter()
 
 
-def _check(response: httpx.Response) -> None:
+def _snippet(response: httpx.Response) -> str:
+    return response.content[: _REPLY_CHARS * 4].decode("utf-8", errors="replace")[:_REPLY_CHARS]
+
+
+def _check_with(response: httpx.Response, *, redact_path: bool) -> None:
     response.read()  # so `ms` runs to the last byte; the caller gets the same body
     request = response.request
-    log.info("http", extra={"method": request.method, "url": str(request.url), "status": response.status_code, "ms": ms_since(request.extensions[_START])})
+    logged_url = f"{request.url.scheme}://{request.url.netloc.decode('ascii', errors='replace')}/..." if redact_path else str(request.url.copy_with(query=None))
+    log.info("http", extra={"method": request.method, "url": logged_url, "status": response.status_code, "ms": ms_since(request.extensions[_START])})
     try:
         response.raise_for_status()
     except httpx.HTTPStatusError as error:
-        error.add_note(f"the server replied: {response.text[:_REPLY_CHARS]}")  # its reply usually says what was wrong
+        error.add_note(f"the server replied: {_snippet(response)}")  # its reply usually says what was wrong
         raise
+
+
+def _check(response: httpx.Response) -> None:
+    _check_with(response, redact_path=False)
+
+
+def _check_redacted(response: httpx.Response) -> None:
+    _check_with(response, redact_path=True)
 
 
 def backoff(attempt: int) -> float:
@@ -137,13 +222,17 @@ def retry_after(response: httpx.Response, now: datetime) -> float | None:
     if value is None or not value.strip():
         return None
     try:
-        return max(float(value), 0.0)
+        seconds = float(value)
     except ValueError:
         pass
+    else:
+        return max(seconds, 0.0) if math.isfinite(seconds) else None
     try:
         when = parsedate_to_datetime(value)
     except TypeError, ValueError:
         return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
     return max((when.astimezone(UTC) - now).total_seconds(), 0.0)
 
 
@@ -153,7 +242,15 @@ def _send(
     """One call, its reply whatever its status: a client from `open_client` raises on 4xx and 5xx, a plain one does
     not, and both are classified by `_failure`. A body is JSON, a decimal as text."""
     query = dict(params) if params is not None and len(params) else None
-    content, sent = (_dumps(body), {**(headers or {}), "Content-Type": "application/json"}) if body is not None else (None, headers)
+    if body is not None:
+        content: bytes | None = _dumps(body)
+        sent_headers: dict[str, str] = dict(headers) if headers is not None else {}
+        has_ct = any(key.lower() == "content-type" for key in sent_headers) or any(key.lower() == "content-type" for key in client.headers)
+        if not has_ct:
+            sent_headers["Content-Type"] = "application/json"
+        sent: Mapping[str, str] | None = sent_headers
+    else:
+        content, sent = None, headers
     try:
         return client.request(method, url, params=query, content=content, headers=sent, timeout=timeout if timeout is not None else httpx.USE_CLIENT_DEFAULT)
     except httpx.HTTPStatusError as error:
@@ -163,7 +260,11 @@ def _send(
 def _failure(response: httpx.Response, what: str, *, now: datetime) -> Exception:
     """A failed reply as the error a scheduler acts on. 404 is the caller's to decide first."""
     status = response.status_code
-    message = f"{what}: the server replied {status} {response.reason_phrase}: {response.text[:_REPLY_CHARS]}"
+    if 300 <= status < 400:  # noqa: PLR2004 -- unexpected HTTP redirect
+        location = response.headers.get("Location")
+        target = f" to {location!r}" if location else ""
+        return RunError(f"{what}: unexpected redirect {status} {response.reason_phrase}{target}")
+    message = f"{what}: the server replied {status} {response.reason_phrase}: {_snippet(response)}"
     if status in TRANSIENT_STATUS:
         return Transient(message, retry_after_s=retry_after(response, now) if status == 429 else None)  # noqa: PLR2004 -- too many requests
     if status in SIGN_IN_STATUS:
@@ -186,7 +287,7 @@ class HttpSource:
 
     def fetch(self, query: str | Http, binds: Mapping[str, Bind], /) -> pa.Table:
         spec = Http(query) if isinstance(query, str) else query
-        path = _format(spec.path, binds, what=spec.path)
+        path = _format(spec.path, binds, what=spec.path, quote_path=True)
         params = {name: _param(_fill(value, binds, what=f"{spec.path} params.{name}")) for name, value in spec.params.items()}
         body = _filled_body(spec.body, binds, what=path) if spec.body is not None else None
         return self._pages(spec, path, params, body)
@@ -199,7 +300,7 @@ class HttpSource:
 
     def limited(self, *, timeout_s: float | None, max_rows: int | None) -> HttpSource:
         """This source with a dataset's own limits in place of its defaults."""
-        return replace(self, timeout_s=timeout_s or self.timeout_s, max_rows=max_rows or self.max_rows)
+        return replace(self, timeout_s=self.timeout_s if timeout_s is None else timeout_s, max_rows=self.max_rows if max_rows is None else max_rows)
 
     def read_only(self) -> nullcontext[HttpSource]:
         return nullcontext(self)
@@ -223,7 +324,8 @@ class HttpSource:
                 msg = f"{path}: more than {spec.max_pages} pages, its max_pages: is a filter missing, or does the limit need raising?"
                 raise InvalidData(msg)
             if isinstance(spec.paginate, NextLink):
-                url, params = str(following), dict[str, str | list[str]]()  # the link carries the next page's parameters
+                origin = self.client.base_url if self.client.base_url.host else response.request.url
+                url, params = _same_origin(origin, str(following), what=path), dict[str, str | list[str]]()  # the link carries the next page's parameters
             else:
                 params = params | {cast("Cursor", spec.paginate).param: str(following)}
 
@@ -243,7 +345,20 @@ class HttpSource:
         raise _failure(response, what, now=self.clock())
 
 
-def _format(text: str, binds: Mapping[str, Bind], *, what: str) -> str:
+def _same_origin(base: httpx.URL, target: str, *, what: str) -> str:
+    """Verify a pagination `NextLink` stays on the same `(scheme, host, port)` as `base` (relative links are allowed)."""
+    parsed = httpx.URL(target)
+    if not parsed.scheme and not parsed.host:
+        return target
+    resolved = base.join(parsed)
+    if (resolved.scheme, resolved.host, resolved.port) != (base.scheme, base.host, base.port):
+        expected = f"{base.scheme}://{base.host}" + (f":{base.port}" if base.port is not None else "")
+        msg = f"{what}: pagination link {str(resolved.copy_with(query=None))!r} leaves the client's origin {expected!r}"
+        raise InvalidData(msg)
+    return target
+
+
+def _format(text: str, binds: Mapping[str, Bind], *, what: str, quote_path: bool = False) -> str:
     """`text` with each `{bind}` (and `{bind:spec}`) filled: a date as ISO 8601. A list cannot fill part of a string."""
     out = []
     for literal, name, spec, _ in string.Formatter().parse(text):
@@ -257,7 +372,8 @@ def _format(text: str, binds: Mapping[str, Bind], *, what: str) -> str:
         if isinstance(value, tuple):
             msg = f"{what}: {{{name}}} is a list, which fills a whole parameter or body value, not part of a string"
             raise TypeError(msg)
-        out.append(format(value, spec) if spec is not None and spec != "" else _text(value))
+        rendered = format(value, spec) if spec is not None and spec != "" else _text(value)
+        out.append(urllib.parse.quote(rendered, safe="") if quote_path else rendered)
     return "".join(out)
 
 
@@ -375,13 +491,21 @@ class HttpPoster:
     """One request's body from its records; None sends them as a JSON list. A single-record API takes `batch_size=1`
     and `lambda records: records[0]`."""
     retries: int = 3
+    max_wait_s: float = 300.0
+    """Cap on a single retry pause (including server `Retry-After`) so one header cannot stall a job indefinitely."""
     wait: Callable[[int], float] = backoff
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], datetime] = utc_now
 
     def __post_init__(self) -> None:
-        if self.batch_size is not None and self.batch_size < 1:
-            msg = f"HttpPoster({self.url}): batch_size is at least 1, not {self.batch_size}"
+        if self.batch_size is not None and (isinstance(self.batch_size, bool) or self.batch_size < 1):
+            msg = f"HttpPoster({self.url}): batch_size is at least 1, not {self.batch_size!r}"
+            raise ValueError(msg)
+        if isinstance(self.retries, bool) or self.retries < 0:
+            msg = f"HttpPoster({self.url}): retries must be a non-negative integer, not {self.retries!r}"
+            raise ValueError(msg)
+        if isinstance(self.max_wait_s, bool) or not math.isfinite(self.max_wait_s) or self.max_wait_s < 0:
+            msg = f"HttpPoster({self.url}): max_wait_s must be finite and >= 0, not {self.max_wait_s!r}"
             raise ValueError(msg)
 
     def send(self, records: pa.Table | Sequence[Mapping[str, object]], *, idempotency_key: str | None = None) -> int:
@@ -425,7 +549,7 @@ class HttpPoster:
             if attempt >= self.retries:
                 msg = f"{what}: failed {attempt + 1} times, its retries spent: {failure}"
                 raise Unavailable(msg) from failure
-            pause = max(self.wait(attempt), failure.retry_after_s or 0.0)
+            pause = min(max(self.wait(attempt), failure.retry_after_s or 0.0), self.max_wait_s)
             log.warning("http post failed transiently; retrying", extra={"url": self.url, "attempt": attempt + 1, "wait_s": pause, "error": str(failure)})
             self.sleep(pause)
             attempt += 1

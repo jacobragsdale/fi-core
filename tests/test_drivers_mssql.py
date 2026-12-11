@@ -640,3 +640,54 @@ def test_connected_is_logged_without_credentials(caplog: pytest.LogCaptureFixtur
     caplog.set_level(logging.INFO)
     database(Server(results=[pa.table({"n": [1]})])).fetch("SELECT 1", {})
     assert "r3ad" not in caplog.text
+
+
+def test_sql_identifier_refuses_three_part_names_and_read_sql_reflects_edits(tmp_path: Path) -> None:
+    assert _sql.identifier("prices") == "prices"
+    assert _sql.identifier("dbo.prices") == "dbo.prices"
+    with pytest.raises(ValueError, match="not a table name"):
+        _sql.identifier("db.dbo.prices")
+
+    sql_file = tmp_path / "q.sql"
+    sql_file.write_text("SELECT 1", encoding="utf-8")
+    assert _sql.statement(str(sql_file)) == "SELECT 1"
+    sql_file.write_text("SELECT 2 AS updated", encoding="utf-8")
+    assert _sql.statement(str(sql_file)) == "SELECT 2 AS updated"
+
+    with pytest.raises(ValueError, match="Out of range float values"):
+        _sql.bound("SELECT %(xs)s", {"xs": (float("nan"),)}, "mssql", what="q")
+    dt = datetime(2026, 1, 2, 15, 30, tzinfo=UTC)
+    assert _sql.bound("SELECT %(ts)s", {"ts": (dt,)}, "mssql", what="q") == {"ts": '["2026-01-02T15:30:00+00:00"]'}
+
+
+@pytest.mark.parametrize("native_error", [64, 233, 1205, 10053, 10054, 10060, 10928, 10929, 40197, 40501, 40540, 40613, 49918, 49919, 49920])
+def test_azure_sql_native_errors_are_transient(native_error: int) -> None:
+    err = mssql_python.DatabaseError("service busy", "", sqlstate="42000", native_error=native_error)
+    assert transient(err)
+
+
+def test_read_only_setup_transient_write_target_logging_and_stage_cleanup(caplog: pytest.LogCaptureFixture) -> None:
+    failing_tx = Server(fails={"BEGIN TRANSACTION": dead()})
+    with pytest.raises(Transient, match="starting read-only transaction"), database(failing_tx).read_only():
+        pass
+
+    write_server = Server(rollback_fails=dead())
+    writer_login = config(server="write.contoso.com", database="writer_db", user="writer", password="w")  # noqa: S106 -- fake test login
+    own = RuntimeError("boom")
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="fi_core.drivers"), pytest.raises(RuntimeError, match="boom"), MssqlDatabase(config(), writer_login, connect=write_server.connect).writing():
+        raise own
+    connected = next(r for r in caplog.records if r.getMessage() == "connected")
+    rollback = next(r for r in caplog.records if "roll back an uncommitted write" in r.getMessage())
+    assert vars(connected)["target"] == "write.contoso.com, database writer_db"
+    assert vars(rollback)["target"] == "write.contoso.com, database writer_db"
+
+    # Stage table is dropped in finally even when UPDATE fails
+    fail_update = Server(counted=[1], fails={"UPDATE t SET": RuntimeError("constraint")})
+    with pytest.raises(RuntimeError, match="constraint"):
+        table(fail_update).upsert(prices({}))
+    assert fail_update.statements()[-1] == "DROP TABLE #job_stage"
+
+    # Arrow slices chunk before binding
+    chunks = list(_sql.arrow_slices(prices({}, {"security_id": "XS2"}), size=1))
+    assert [chunk.num_rows for chunk in chunks] == [1, 1]

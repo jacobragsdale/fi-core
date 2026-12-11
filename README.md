@@ -46,16 +46,19 @@ masks, runs pydantic only on columns that declare rules, and finds each failing 
 
 | Module | What it holds | I/O |
 | --- | --- | --- |
-| `fi_core.data` | `Row`, `conform`, `frame`, `Dataset`, `Provider`, `Source`, the `Table`/`Writer`/`Destination` protocol, `diff`/shadow | no |
-| `fi_core.data.loader` | `Loader`, `load_all`, `Policy`, `Cache`: one retry loop, batching, read-only transactions | yes |
+| `fi_core.data` | `Row`, `conform`, `frame`, `Dataset`, `Provider`, `Source`, the `Table`/`Writer`/`Destination` protocol, shadow (`atol`/`rtol`) | no |
+| `fi_core.diff` | `diff_frames` (`atol`/`rtol`), `FrameDiff` | no |
+| `fi_core.params` | `apply_overrides`, `parse_override_value` (dotted paths, `Decimal`, string preservation) | no |
+| `fi_core.data.loader` | `Loader` (`load`, `load_arrow`), `load_all`, `Policy`, `Cache`: one retry loop, batching, read-only transactions | yes |
 | `fi_core.data.layers` | `FolderLayer`, `SnapshotLayer`, `Patches` | yes |
-| `fi_core.storage` | `Root`: local or ADLS paths, atomic writes | yes |
+| `fi_core.storage` | `Root`: local or ADLS paths, atomic writes, `held` locks | yes |
 | `fi_core.files` | `FileSource`, `write_file`, `ParquetTable` | yes |
-| `fi_core.errors`, `fi_core.meta` | failures and `ExitCode`; `Meta` (owner, SLA, runbook, schedules) and assets | no |
-| `fi_core.environments` | the environments file, opening its sources and destinations, `variables` | yes |
-| `fi_core.manifest` | `manifest.json`: `JobManifest`, `Manifest`, `scheduled` | yes |
+| `fi_core.errors`, `fi_core.meta` | failures and `ExitCode`; `Meta` (owner, SLA, runbook, schedules, `schedule_timezone`), run labels, and assets (`Asset.table`/`output`/`file`/`http`) | no |
+| `fi_core.environments` | the environments file, `load_env_file`, opening sources/destinations, `variables`, `preflight` | yes |
+| `fi_core.io`, `fi_core.auth`, `fi_core.cli` | notebook/script `Session` (`load`, `load_arrow`, `load_many`, `compare`, `explain`), Entra/desktop auth, `ficore` CLI | yes |
+| `fi_core.manifest` | `manifest.json`: `JobManifest`, `Manifest`, `scheduled`, `used_sources` | yes |
 | `fi_core.status` | the termination log: `Status`, `Tracker` | yes |
-| `fi_core.logs`, `fi_core.testing` | logging, `check_imports` | yes |
+| `fi_core.logs`, `fi_core.testing` | logging, `check_imports`, `audit_no_io` | yes |
 
 Pure modules never import I/O modules or drivers: `uv run lint-imports` enforces it.
 

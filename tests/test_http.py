@@ -590,3 +590,93 @@ def test_poster_refuses_a_value_json_cannot_carry_and_sends_nothing(server: Serv
 def test_poster_requires_idempotent_to_be_said(client: httpx.Client) -> None:
     with pytest.raises(TypeError, match="idempotent"):
         HttpPoster(client, "/v1/orders")  # ty: ignore[missing-argument] -- the point of the test
+
+
+@pytest.mark.parametrize("retries", [0, 3])
+def test_build_client_honors_corporate_proxies_and_no_proxy(monkeypatch: pytest.MonkeyPatch, retries: int) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.contoso.com:8080")
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.contoso.com:8080")
+    monkeypatch.setenv("NO_PROXY", "localhost,.internal.contoso.com,10.0.0.1")
+
+    with build_client(BASE, retries=retries) as built:
+        ext_https = built._transport_for_url(httpx.URL("https://api.contoso.com/v1"))  # noqa: SLF001 -- verifying httpx proxy mount selection
+        ext_http = built._transport_for_url(httpx.URL("http://api.contoso.com/v1"))  # noqa: SLF001 -- verifying httpx proxy mount selection
+        internal = built._transport_for_url(httpx.URL("https://svc.internal.contoso.com/v1"))  # noqa: SLF001 -- verifying NO_PROXY bypass
+        local = built._transport_for_url(httpx.URL("http://localhost:8000/v1"))  # noqa: SLF001 -- verifying NO_PROXY bypass
+        assert isinstance(ext_https, httpx.HTTPTransport)
+        assert isinstance(ext_http, httpx.HTTPTransport)
+        assert isinstance(internal, httpx.HTTPTransport)
+        assert isinstance(local, httpx.HTTPTransport)
+        assert type(ext_https._pool).__name__ == "HTTPProxy"  # noqa: SLF001 -- httpcore proxy pool
+        assert type(ext_http._pool).__name__ == "HTTPProxy"  # noqa: SLF001 -- httpcore proxy pool
+        assert type(internal._pool).__name__ == "ConnectionPool"  # noqa: SLF001 -- direct pool
+        assert type(local._pool).__name__ == "ConnectionPool"  # noqa: SLF001 -- direct pool
+        assert getattr(internal._pool, "_retries") == retries  # noqa: B009, SLF001 -- verify configured retries
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "Infinity"])
+def test_retry_after_rejects_non_finite_numbers(value: str) -> None:
+    assert retry_after(httpx.Response(429, headers={"Retry-After": value}), NOW) is None
+
+
+def test_retry_after_treats_naive_http_date_as_utc() -> None:
+    naive_header = "Tue, 01 Dec 2026 18:01:00 -0000"
+    assert retry_after(httpx.Response(429, headers={"Retry-After": naive_header}), NOW) == 60.0
+
+
+def test_check_strips_query_string_when_logging(server: Server, client: httpx.Client, caplog: pytest.LogCaptureFixture) -> None:
+    server.replies = [replying(body={"ok": True})]
+    with caplog.at_level(logging.INFO, logger="fi_core.http"):
+        client.get("/v1/ping?api_key=SECRET&date=2026-12-01")
+    (logged,) = [r for r in caplog.records if r.getMessage() == "http"]
+    assert vars(logged)["url"] == f"{BASE}/v1/ping"
+    assert "SECRET" not in caplog.text
+
+
+def test_path_binds_are_percent_encoded_but_params_and_body_stay_raw(server: Server, source: HttpSource) -> None:
+    source.fetch(Http("/v1/items/{item_id}", method="POST", params={"q": "{item_id}"}, body={"id": "{item_id}"}), {"item_id": "A/B?x=1#f"})
+    (request,) = server.seen
+    assert request.url.raw_path.startswith(b"/v1/items/A%2FB%3Fx%3D1%23f")
+    assert request.url.params["q"] == "A/B?x=1#f"
+    assert server.bodies() == [{"id": "A/B?x=1#f"}]
+
+
+@pytest.mark.parametrize("bad_link", ["https://evil.example.com/v1/items?page=2", "http://api.contoso.com/v1/items?page=2", "//evil.example.com/v1/items"])
+def test_next_link_refuses_cross_origin_and_scheme_downgrade(server: Server, source: HttpSource, bad_link: str) -> None:
+    server.replies = [replying(body={"data": [{"id": "A"}], "links": {"next": bad_link}})]
+    with pytest.raises(InvalidData, match="leaves the client's origin"):
+        source.fetch(Http("/v1/items", records_path="data", paginate=NextLink("links.next")), {})
+    assert len(server.seen) == 1
+
+
+def test_redirect_3xx_is_a_run_error_naming_location(server: Server, source: HttpSource) -> None:
+    server.replies = [replying(302, text="", headers={"Location": "https://login.contoso.com/sso"})]
+    with pytest.raises(RunError, match=r"unexpected redirect 302.*https://login\.contoso\.com/sso") as caught:
+        source.fetch("/v1/prices", {})
+    assert type(caught.value) is RunError
+
+
+def test_poster_validates_retries_caps_retry_after_and_preserves_custom_content_type(server: Server, client: httpx.Client, waits: list[float]) -> None:
+    with pytest.raises(ValueError, match="retries"):
+        poster(client, waits, idempotent=True, retries=-1)
+    with pytest.raises(ValueError, match="retries"):
+        poster(client, waits, idempotent=True, retries=True)
+
+    server.replies = [replying(429, text="slow", headers={"Retry-After": "86400"}), replying(200)]
+    poster(client, waits, idempotent=True, max_wait_s=60.0).send(RECORDS)
+    assert waits == [60.0]
+
+    server.seen.clear()
+    server.replies = [replying(200)]
+    with open_client(BASE, headers={"content-type": "application/vnd.contoso+json"}, transport=httpx.MockTransport(server)) as custom_client:
+        poster(custom_client, [], idempotent=False).send(RECORDS)
+    assert server.seen[0].headers["content-type"] == "application/vnd.contoso+json"
+
+
+def test_open_client_redact_url_path_hides_webhook_secret_token(server: Server, caplog: pytest.LogCaptureFixture) -> None:
+    server.replies = [replying(200)]
+    with caplog.at_level("INFO", logger="fi_core.http"), open_client("", transport=httpx.MockTransport(server), redact_url_path=True) as webhook_client:
+        webhook_client.post("https://hooks.contoso.com/services/T123/B456/TOPSECRETTOKEN", json={"text": "hi"})
+    record = next(item for item in caplog.records if item.msg == "http")
+    assert getattr(record, "url", "") == "https://hooks.contoso.com/..."
+    assert "TOPSECRETTOKEN" not in str(getattr(record, "url", ""))

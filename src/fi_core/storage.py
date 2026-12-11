@@ -13,7 +13,10 @@ VDI, asks the VM's managed identity first. The query never appears in a location
 hold a secret. A container's root is never created: a role scoped to the container cannot, so it must exist."""
 
 import logging
+import math
 import os
+import random
+import re
 import socket
 import time
 import uuid
@@ -33,11 +36,39 @@ COMPRESSION = "zstd"
 """How every Parquet file is compressed. A reader needs no setting: each file records its codec."""
 COMPRESSION_LEVEL = 1
 
+__all__ = ["COMPRESSION", "COMPRESSION_LEVEL", "Root", "held"]
+
+_WINDOWS_ROOT = re.compile(r"^[A-Za-z]:/+$")
+_WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:$")
+
+
+def _normalize_path(path: str) -> str:
+    if path == "/":
+        return "/"
+    if _WINDOWS_ROOT.fullmatch(path):
+        return f"{path[0]}:/"
+    return path.rstrip("/")
+
+
+def _parent_of(raw: str) -> str:
+    if raw == "/":
+        return "/"
+    if _WINDOWS_ROOT.fullmatch(raw) or _WINDOWS_DRIVE.fullmatch(raw):
+        return f"{raw[0]}:/"
+    head, sep, _ = raw.rstrip("/").rpartition("/")
+    if not sep:
+        return "."
+    if not head:
+        return "/"
+    if _WINDOWS_DRIVE.fullmatch(head):
+        return f"{head}/"
+    return head
+
 
 @dataclass(frozen=True)
 class Root:
     fs: pafs.FileSystem
-    path: str  # the root inside `fs`, `/`-separated, without a trailing `/`
+    path: str  # the root inside `fs`, `/`-separated, without a trailing `/` except `/` or `C:/`
     location: str  # as configured, without a URL's query, for messages
 
     @classmethod
@@ -48,22 +79,27 @@ class Root:
         if "://" in text:
             _check_azure(text)
             fs, path = pafs.FileSystem.from_uri(text)
-            return cls(fs, path.rstrip("/"), text.split("?", 1)[0])
+            return cls(fs, _normalize_path(path), text.split("?", 1)[0])
         # pyarrow takes absolute paths only, with `/` on Windows too
-        return cls(pafs.LocalFileSystem(), Path(location).resolve().as_posix().rstrip("/"), text)
+        return cls(pafs.LocalFileSystem(), _normalize_path(Path(location).resolve().as_posix()), text)
 
     def __truediv__(self, name: str) -> Root:
-        return Root(self.fs, f"{self.path}/{name}", f"{self.location.rstrip('/')}/{name}")
+        part = name.strip("/")
+        if not part:
+            return self
+        joined_path = f"/{part}" if self.path == "/" else (part if not self.path else f"{self.path.rstrip('/')}/{part}")
+        joined_loc = f"/{part}" if self.location == "/" else (part if not self.location else f"{self.location.rstrip('/')}/{part}")
+        return Root(self.fs, joined_path, joined_loc)
 
     @property
     def name(self) -> str:
+        if self.path == "/" or _WINDOWS_ROOT.fullmatch(self.path):
+            return ""
         return self.path.rsplit("/", 1)[-1]
 
     @property
     def parent(self) -> Root:
-        parent, _, _ = self.path.rpartition("/")
-        location, _, _ = self.location.rstrip("/").rpartition("/")
-        return Root(self.fs, parent, location)
+        return Root(self.fs, _parent_of(self.path), _parent_of(self.location))
 
     def exists(self) -> bool:
         return bool(self.fs.get_file_info(self.path).type != pafs.FileType.NotFound)
@@ -96,10 +132,8 @@ class Root:
         the same table whoever wrote it. Zstandard at its lowest level is a few times smaller than snappy for a run's
         tables, at little more CPU."""
         metadata = {key: value for key, value in (table.schema.metadata or {}).items() if key != b"pandas"}
-        with _replacing(self) as temporary:
-            pq.write_table(
-                table.replace_schema_metadata(metadata or None), temporary.path, filesystem=self.fs, compression=compression, compression_level=compression_level, row_group_size=row_group_size
-            )
+        with _replacing(self) as temporary, self.fs.open_output_stream(temporary.path) as stream:
+            pq.write_table(table.replace_schema_metadata(metadata or None), stream, compression=compression, compression_level=compression_level, row_group_size=row_group_size)
 
     def delete_file(self) -> None:
         self.fs.delete_file(self.path)
@@ -117,14 +151,18 @@ class Root:
         self.fs.delete_dir(self.path)
 
     def move_to(self, other: Root) -> None:
+        if self.fs is not other.fs and self.fs != other.fs:
+            msg = f"cannot move {self.location} ({self.fs.type_name}) to {other.location} ({other.fs.type_name}): different filesystems"
+            raise ValueError(msg)
         self.fs.move(self.path, other.path)
 
 
 @contextmanager
-def held(lock: Root) -> Generator[None]:
+def held(lock: Root, *, wait_s: float = 0.0) -> Generator[None]:
     """Hold the file `lock` for the block, so one process at a time does what it guards, as publishing a run; it is
-    deleted when the block ends, however it ends. The file names its holder: host, pid and start time. While another
-    holds it, raise `FileExistsError` naming that holder and the file.
+    deleted when the block ends, however it ends. The file names its holder: host, pid, start time and unique token.
+    While another holds it, wait up to `wait_s` seconds (default `0.0`, fail immediately) before raising
+    `FileExistsError` naming that holder and the file.
 
     On a local or mounted path the file is created exclusively (`O_EXCL`, which SMB and NFSv3+ honour), so two
     processes can never both hold it. A URL root has no exclusive create through `pyarrow.fs`: there the lock checks
@@ -132,24 +170,65 @@ def held(lock: Root) -> Generator[None]:
 
     A lock left by a process that died without unwinding (SIGKILL, out of memory) is not broken here, since no host can
     tell whether a process on another is alive: a person checks and deletes the file."""
+    if isinstance(wait_s, bool) or not math.isfinite(wait_s) or wait_s < 0:
+        msg = f"wait_s must be finite and >= 0, got {wait_s!r}"
+        raise ValueError(msg)
     lock.parent.make_dir()
-    try:
-        _create(lock, f"host {socket.gethostname()}, pid {os.getpid()}, since {datetime.now(UTC).isoformat(timespec='seconds')}")
-    except FileExistsError:
-        msg = f"{lock.location} is held by {_holder(lock)}: check that process, and delete the file if it is gone"
-        raise FileExistsError(msg) from None
+    token = uuid.uuid4().hex
+    holder = f"host {socket.gethostname()}, pid {os.getpid()}, since {datetime.now(UTC).isoformat(timespec='seconds')}, token {token}"
+    deadline = time.monotonic() + wait_s if wait_s > 0 else None
+    while True:
+        try:
+            _create(lock, holder)
+            break
+        except FileExistsError:
+            if deadline is None or (remaining := deadline - time.monotonic()) <= 0:
+                msg = f"{lock.location} is held by {_holder(lock)}: check that process, and delete the file if it is gone"
+                raise FileExistsError(msg) from None
+            time.sleep(min(remaining, random.uniform(0.01, 0.05)))  # noqa: S311 -- jitter for lock retry, not cryptographic
     try:
         yield
     finally:
-        with suppress(FileNotFoundError):
-            lock.delete_file()
+        _release(lock, holder)
+
+
+def _release(lock: Root, holder: str) -> None:
+    try:
+        current = lock.read_bytes().decode(errors="replace").strip()
+    except FileNotFoundError:
+        return
+    except OSError:
+        log.warning("could not verify ownership of lock %s before releasing", lock.location, exc_info=True)
+        return
+    if current != holder:
+        log.warning("not releasing lock %s: ownership changed to %s", lock.location, current)
+        return
+    try:
+        lock.delete_file()
+    except FileNotFoundError:
+        return
+    except OSError:
+        log.warning("could not release lock %s", lock.location, exc_info=True)
 
 
 def _create(lock: Root, holder: str) -> None:
     """Create `lock` holding `holder`, or raise `FileExistsError`: exclusively on a local or mounted path."""
     if isinstance(lock.fs, pafs.LocalFileSystem):
-        with os.fdopen(os.open(lock.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "w", encoding="utf-8") as file:
-            file.write(holder)
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+        fd = os.open(lock.path, flags, 0o644)
+        try:
+            data = holder.encode()
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                written += os.write(fd, view[written:])
+        except BaseException:
+            with suppress(OSError):
+                os.close(fd)
+            with suppress(OSError):
+                Path(lock.path).unlink()
+            raise
+        os.close(fd)
         return
     if lock.exists():
         raise FileExistsError(lock.location)

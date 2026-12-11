@@ -9,9 +9,9 @@ bound."""
 import json
 import logging
 import re
-from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime
-from functools import cache
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from datetime import UTC, date, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -37,11 +37,11 @@ _NOT_SQL = re.compile(r"'(?:[^']|'')*'|\"[^\"]*\"|--[^\n]*|/\*.*?\*/", re.DOTALL
 """String literals, quoted identifiers and comments, where a `:name` is text, as `TO_CHAR(t, 'HH24:MI')`."""
 
 
-_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$#]*(?:\.[A-Za-z_][A-Za-z0-9_$#]*){0,2}")
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$#]*(?:\.[A-Za-z_][A-Za-z0-9_$#]*)?")
 
 
 def identifier(name: str) -> str:
-    """A table's name, as a statement names it unquoted: letters, digits, `_`, `$` and `#`, with up to two `.`s."""
+    """A table's name, as a statement names it unquoted: letters, digits, `_`, `$` and `#`, with at most one `.` (`table` or `schema.table`)."""
     if not _IDENTIFIER.fullmatch(name):
         msg = f"{name!r} is not a table name a statement can hold: letters, digits, _, $ and #, as schema.table"
         raise ValueError(msg)
@@ -61,15 +61,28 @@ def statement(query: str | Http) -> str:
     return _read_sql(query) if query.endswith(".sql") else query
 
 
-@cache
 def _read_sql(path: str) -> str:
-    return Path(path).read_text(encoding="utf-8")
+    resolved = Path(path).resolve()
+    info = resolved.stat()
+    return _read_sql_cached(resolved, info.st_mtime_ns, info.st_size)
+
+
+@lru_cache(maxsize=256)
+def _read_sql_cached(path: Path, mtime_ns: int, size: int) -> str:
+    del mtime_ns, size
+    return path.read_text(encoding="utf-8")
 
 
 def label(query: str | Http) -> str:
     """A query as errors and logs name it: its file, or its SQL on one line, cut short."""
     text = " ".join(str(query).split())
     return text if len(text) <= 120 else f"{text[:117]}..."  # noqa: PLR2004 -- a line's worth
+
+
+def _json_bind_default(value: object) -> str:
+    if isinstance(value, date):
+        return value.isoformat()
+    return str(value)
 
 
 def bound(sql: str, binds: Mapping[str, Bind], dialect: SqlDialect, *, what: str) -> dict[str, object]:
@@ -80,7 +93,7 @@ def bound(sql: str, binds: Mapping[str, Bind], dialect: SqlDialect, *, what: str
     if missing := sorted(named - binds.keys()):
         msg = f"{what} binds {', '.join(missing)}, which this load does not give: it gives {', '.join(sorted(binds)) or 'none'}"
         raise ValueError(msg)
-    return {name: json.dumps(list(value), default=str) if isinstance(value, tuple) else value for name, value in binds.items() if name in named}
+    return {name: json.dumps(list(value), default=_json_bind_default, allow_nan=False) if isinstance(value, tuple) else value for name, value in binds.items() if name in named}
 
 
 def lowered(table: pa.Table) -> pa.Table:
@@ -149,6 +162,12 @@ def distinct(table: pa.Table) -> pa.Table:
 
 def slices[T](rows: Sequence[T]) -> list[Sequence[T]]:
     return [rows[start : start + WRITE_ROWS] for start in range(0, len(rows), WRITE_ROWS)]
+
+
+def arrow_slices(table: pa.Table, size: int = WRITE_ROWS) -> Iterator[pa.Table]:
+    """Yield slices of `table` of at most `size` rows in Arrow before Python materialization."""
+    for start in range(0, table.num_rows, size):
+        yield table.slice(start, size)
 
 
 def check_count(what: str, expected: int, counted: int) -> None:

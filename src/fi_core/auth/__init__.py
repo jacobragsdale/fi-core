@@ -12,11 +12,30 @@ import importlib.util
 import json
 import os
 import sys
+import threading
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Protocol, cast, override
 
+import truststore
+
 _MISSING = object()
+
+__all__ = [
+    "KeyVaultEnviron",
+    "SecretFetcher",
+    "assert_no_desktop",
+    "assert_outside_git_repo",
+    "desktop_marker_path",
+    "desktop_opt_in_active",
+    "desktop_package_installed",
+    "entra_token_provider",
+    "read_opt_in_marker",
+    "remove_opt_in_marker",
+    "resolve_environ",
+    "var_to_secret_name",
+    "write_opt_in_marker",
+]
 
 
 class SecretFetcher(Protocol):
@@ -42,34 +61,39 @@ def var_to_secret_name(var_name: str, mapping: Mapping[str, str] = {}) -> str:
 
 
 class KeyVaultEnviron(Mapping[str, str]):
-    """Lazy in-memory environment mapping: checks `base` first, then fetches missing variables once from Key Vault."""
+    """Lazy thread-safe in-memory environment mapping: checks `base` first, then fetches missing variables once from Key Vault."""
 
     def __init__(self, base: Mapping[str, str], fetcher: SecretFetcher, *, secret_map: Mapping[str, str] = {}) -> None:
         self._base = base
         self._fetcher = fetcher
         self._secret_map = dict(secret_map)
         self._cache: dict[str, str | object] = {}
+        self._lock = threading.Lock()
 
     def _lookup(self, key: str) -> str | None:
         if key in self._base:
             return self._base[key]
-        if key in self._cache:
-            cached = self._cache[key]
-            return None if cached is _MISSING else cast("str", cached)
-        secret_name = var_to_secret_name(key, self._secret_map)
-        found = self._fetcher.get_secret(secret_name)
-        self._cache[key] = _MISSING if found is None else found
-        return found
+        with self._lock:
+            if key in self._cache:
+                cached = self._cache[key]
+                return None if cached is _MISSING else cast("str", cached)
+            secret_name = var_to_secret_name(key, self._secret_map)
+            found = self._fetcher.get_secret(secret_name)
+            self._cache[key] = _MISSING if found is None else found
+            return found
 
     def refresh(self, key: str) -> str | None:
         """Clear any cached in-memory value for `key` and re-fetch once from Key Vault (for credential rotation)."""
-        self._cache.pop(key, None)
         if key in self._base:
+            with self._lock:
+                self._cache.pop(key, None)
             return self._base[key]
-        secret_name = var_to_secret_name(key, self._secret_map)
-        found = self._fetcher.get_secret(secret_name)
-        self._cache[key] = _MISSING if found is None else found
-        return found
+        with self._lock:
+            self._cache.pop(key, None)
+            secret_name = var_to_secret_name(key, self._secret_map)
+            found = self._fetcher.get_secret(secret_name)
+            self._cache[key] = _MISSING if found is None else found
+            return found
 
     @override
     def __getitem__(self, key: str) -> str:
@@ -86,15 +110,17 @@ class KeyVaultEnviron(Mapping[str, str]):
 
     @override
     def __iter__(self) -> Iterator[str]:
-        seen = set(self._base)
-        yield from self._base
-        for key, value in self._cache.items():
-            if key not in seen and value is not _MISSING:
-                yield key
+        base_keys = list(self._base)
+        seen = set(base_keys)
+        with self._lock:
+            extra = [key for key, value in self._cache.items() if key not in seen and value is not _MISSING]
+        yield from base_keys
+        yield from extra
 
     @override
     def __len__(self) -> int:
-        extra = sum(1 for key, value in self._cache.items() if key not in self._base and value is not _MISSING)
+        with self._lock:
+            extra = sum(1 for key, value in self._cache.items() if key not in self._base and value is not _MISSING)
         return len(self._base) + extra
 
 
@@ -115,9 +141,23 @@ def assert_outside_git_repo(path: Path) -> None:
             raise ValueError(msg)
 
 
+def _module_installed(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except ModuleNotFoundError:
+        return False
+
+
 def desktop_package_installed() -> bool:
     """Whether the dev-only `fi-core[desktop]` extra is installed in this Python environment."""
-    return importlib.util.find_spec("azure.identity.broker") is not None and importlib.util.find_spec("azure.keyvault.secrets") is not None
+    return _module_installed("azure.identity.broker") and _module_installed("azure.keyvault.secrets")
+
+
+def assert_no_desktop() -> None:
+    """Raise `RuntimeError` if any `fi-core[desktop]` package is installed (public check for production image builds)."""
+    if _module_installed("azure.identity.broker") or _module_installed("azure.keyvault.secrets"):
+        msg = "fi-core[desktop] packages (azure-identity-broker / azure-keyvault-secrets) must not be installed in production images"
+        raise RuntimeError(msg)
 
 
 def desktop_opt_in_active(*, marker_path: Path | None = None) -> bool:
@@ -137,8 +177,8 @@ def read_opt_in_marker(marker_path: Path | None = None) -> dict[str, str] | None
     return {str(k): str(v) for k, v in cast("dict[object, object]", parsed).items() if isinstance(v, str)}
 
 
-def write_opt_in_marker(*, client_id: str | None = None, tenant_id: str | None = None, marker_path: Path | None = None) -> Path:
-    """Record desktop opt-in outside any git repo (stores non-secret client/tenant ids only, never tokens or secrets)."""
+def write_opt_in_marker(*, client_id: str | None = None, tenant_id: str | None = None, device_code: bool = False, marker_path: Path | None = None) -> Path:
+    """Record desktop opt-in outside any git repo (stores non-secret client/tenant ids and mode only, never tokens or secrets)."""
     marker = desktop_marker_path() if marker_path is None else marker_path
     assert_outside_git_repo(marker)
     marker.parent.mkdir(parents=True, exist_ok=True)
@@ -147,6 +187,8 @@ def write_opt_in_marker(*, client_id: str | None = None, tenant_id: str | None =
         payload["client_id"] = client_id
     if tenant_id is not None:
         payload["tenant_id"] = tenant_id
+    if device_code:
+        payload["device_code"] = "true"
     marker.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return marker
 
@@ -167,15 +209,20 @@ def entra_token_provider(scope: str, *, marker_path: Path | None = None, credent
     if desktop_opt_in_active(marker_path=marker_path):
         from fi_core.auth import _desktop  # noqa: PLC0415 -- optional [desktop] extra
 
+        truststore.inject_into_ssl()
         settings = read_opt_in_marker(marker_path) or {}
-        cred = _desktop.broker_credential(client_id=settings.get("client_id"), tenant_id=settings.get("tenant_id"))
+        cred = _desktop.broker_credential(client_id=settings.get("client_id"), tenant_id=settings.get("tenant_id"), device_code=settings.get("device_code") == "true")
         return lambda: cred.get_token(scope).token
     try:
         from azure.identity import ManagedIdentityCredential, WorkloadIdentityCredential  # noqa: PLC0415 -- optional [entra] extra
     except ImportError as error:
         msg = f"HTTP source scope {scope!r} requires the [entra] extra: install fi-core[entra]"
         raise ImportError(msg) from error
-    raw_cred = WorkloadIdentityCredential() if os.environ.get("AZURE_FEDERATED_TOKEN_FILE") is not None else ManagedIdentityCredential()
+    if bool(os.environ.get("AZURE_FEDERATED_TOKEN_FILE", "").strip()):
+        raw_cred = WorkloadIdentityCredential()
+    else:
+        client_id = os.environ.get("AZURE_CLIENT_ID", "").strip() or None
+        raw_cred = ManagedIdentityCredential(client_id=client_id)
 
     def _get_token() -> str:
         token: object = raw_cred.get_token(scope).token
@@ -202,5 +249,5 @@ def resolve_environ(
     from fi_core.auth import _desktop  # noqa: PLC0415 -- optional [desktop] extra
 
     settings = read_opt_in_marker(marker_path) or {}
-    kv_fetcher = _desktop.KeyVaultSecretFetcher(vault_url, client_id=settings.get("client_id"), tenant_id=settings.get("tenant_id"))
+    kv_fetcher = _desktop.KeyVaultSecretFetcher(vault_url, client_id=settings.get("client_id"), tenant_id=settings.get("tenant_id"), device_code=settings.get("device_code") == "true")
     return KeyVaultEnviron(effective_base, kv_fetcher, secret_map=secret_map)

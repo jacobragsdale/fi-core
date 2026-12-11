@@ -15,7 +15,7 @@ from fi_core.data import Dataset, Row, ShadowRoute
 from fi_core.data.loader import Policy
 from fi_core.drivers.mssql import MssqlDatabase
 from fi_core.drivers.oracle import OracleDatabase
-from fi_core.environments import Environment, NoopDestination, open_destination, open_loader, open_source, open_sources, preflight, read, resolve_environment_selector
+from fi_core.environments import Environment, NoopDestination, load_env_file, merge, open_destination, open_loader, open_source, open_sources, preflight, read, resolve_environment_selector, variables
 from fi_core.files import FileSource, ParquetDestination
 from fi_core.http import HttpSource
 from fi_core.storage import Root
@@ -228,8 +228,8 @@ def test_providers_are_names_or_shadow_routes(tmp_path: Path) -> None:
         [environments.dev.providers]
         prices = "warehouse"
         quotes = { primary = "warehouse", shadow = "vendor" }
-        ratings = { primary = "warehouse", shadow = "vendor", tolerance = 0.5 }
-        rates = { primary = "warehouse", shadow = "vendor", tolerance = { rate = 0.001, spread = 1 } }
+        ratings = { primary = "warehouse", shadow = "vendor", atol = 0.5 }
+        rates = { primary = "warehouse", shadow = "vendor", atol = { rate = 0.001, spread = 1 }, rtol = 0.01 }
         """,
     )
     env = read(path, "dev")
@@ -237,8 +237,8 @@ def test_providers_are_names_or_shadow_routes(tmp_path: Path) -> None:
     assert env.providers == {
         "prices": "warehouse",
         "quotes": ShadowRoute("warehouse", "vendor"),
-        "ratings": ShadowRoute("warehouse", "vendor", 0.5),
-        "rates": ShadowRoute("warehouse", "vendor", {"rate": 0.001, "spread": 1.0}),
+        "ratings": ShadowRoute("warehouse", "vendor", atol=0.5),
+        "rates": ShadowRoute("warehouse", "vendor", atol={"rate": 0.001, "spread": 1.0}, rtol=0.01),
     }
 
 
@@ -250,9 +250,9 @@ def test_providers_are_names_or_shadow_routes(tmp_path: Path) -> None:
         ('{ primary = "a" }', TypeError, "names its primary and shadow"),
         ('{ primary = "a", shadow = "b", weight = 1 }', ValueError, r"unknown keys \['weight'\]"),
         ('{ primary = "a", shadow = "a" }', ValueError, "two different provider names"),
-        ('{ primary = "a", shadow = "b", tolerance = "big" }', TypeError, "tolerance is a number"),
-        ('{ primary = "a", shadow = "b", tolerance = { x = true } }', TypeError, "tolerance is a number"),
-        ('{ primary = "a", shadow = "b", tolerance = -1 }', ValueError, "finite and >= 0"),
+        ('{ primary = "a", shadow = "b", atol = "big" }', TypeError, "atol is a number"),
+        ('{ primary = "a", shadow = "b", rtol = { x = true } }', TypeError, "rtol is a number"),
+        ('{ primary = "a", shadow = "b", atol = -1 }', ValueError, "finite and >= 0"),
     ],
 )
 def test_a_bad_provider_route_fails_naming_it(tmp_path: Path, spec: str, error: type[Exception], message: str) -> None:
@@ -555,8 +555,92 @@ kind = "noop"
         assert noop_dest == NoopDestination("desk_email")
 
 
-@pytest.mark.parametrize(("section", "kind"), [("sources", "postgres"), ("destinations", "ftp")])
+@pytest.mark.parametrize(("section", "kind"), [("sources", "postgres"), ("destinations", "ftp"), ("sources", "http://bad"), ("sources", ":Missing"), ("sources", "a:b:c")])
 def test_read_refuses_an_unknown_kind(tmp_path: Path, section: str, kind: str) -> None:
     path = environments(tmp_path, f'[environments.dev.{section}.x]\nkind = "{kind}"\n')
     with pytest.raises(ValueError, match=f"{section}.x: kind '{kind}' is none of"):
         read(path, "dev")
+
+
+def test_load_env_file_precedence_and_required_flag(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("A=from_dotenv\nB=from_dotenv\n", encoding="utf-8")
+    merged, folder = load_env_file(base_dir=tmp_path, environ={"A": "from_process"})
+    assert merged == {"A": "from_process", "B": "from_dotenv"}
+    assert folder == tmp_path
+
+    missing_ok, folder2 = load_env_file("missing.env", base_dir=tmp_path, environ={"X": "1"}, required=False)
+    assert (missing_ok, folder2) == ({"X": "1"}, tmp_path)
+
+    with pytest.raises(FileNotFoundError, match=r"missing\.env"):
+        load_env_file("missing.env", base_dir=tmp_path, environ={}, required=True)
+
+
+def test_preflight_validates_sql_write_creds_and_config_models() -> None:
+    env = Environment("dev", "environments.toml", sources={"wh": WAREHOUSE, "bad_http": {"kind": "http", "url": "not-a-url"}}, destinations={"bad_file": {"kind": "file", "path": "wrong_key"}})
+    reasons = preflight(env, sources=["wh", "bad_http"], destinations=["wh", "bad_file"], environ={"CONTOSO_READER": "reader", "CONTOSO_READER_PASSWORD": "r"})
+    assert any("bad_http" in r and "url" in r for r in reasons), reasons
+    assert any("CONTOSO_WRITER" in r for r in reasons), reasons
+    assert any("bad_file" in r and "root, not path" in r for r in reasons), reasons
+
+
+def test_merge_anchors_base_relative_paths_and_read_handles_vars_and_adapter_policy(tmp_path: Path, adapters: Path) -> None:
+    base_dir = tmp_path / "base_pkg"
+    overlay_dir = tmp_path / "overlay_pkg"
+    (base_dir / "fixtures").mkdir(parents=True)
+    overlay_dir.mkdir()
+    base_toml = environments(
+        base_dir,
+        """
+        [environments.dev]
+        snapshot_root = "snaps"
+        data = ["${FIX_DIR}"]
+        [environments.dev.sources.local]
+        kind = "file"
+        root = "raw"
+        [environments.dev.sources.var_root]
+        kind = "file"
+        root = "${DYNAMIC}/raw"
+        [environments.dev.destinations.out]
+        kind = "file"
+        root = "out"
+        [environments.dev.alerting.notifiers.slack]
+        webhook_url = "${SLACK_WEBHOOK}"
+        default_channel = "${ALERT_CHANNEL}"
+        """,
+    )
+    overlay_toml = environments(
+        overlay_dir,
+        f"""
+        [environments.dev.sources.api]
+        kind = "http"
+        url = "https://api.contoso.com"
+        timeout_s = "${{API_TIMEOUT}}"
+        max_concurrent = "${{API_CONCURRENCY}}"
+        [environments.dev.sources.custom]
+        kind = "contoso_adapters:Adapter"
+        events = "{adapters.as_posix()}"
+        whole = true
+        sparse = true
+        """,
+    )
+    base_env = read(base_toml, "dev", environ={"FIX_DIR": "fixtures"})
+    assert base_env.data == (base_dir / "fixtures",)
+    overlay_env = read(overlay_toml, "dev")
+    merged = merge(base_env, overlay_env)
+
+    assert merged.snapshot_root == str(base_dir / "snaps")
+    assert merged.sources["local"]["root"] == str(base_dir / "raw")
+    assert merged.sources["var_root"]["root"] == "${DYNAMIC}/raw"
+    assert merged.destinations["out"]["root"] == str(base_dir / "out")
+
+    with open_sources(merged, environ={"API_TIMEOUT": "15", "API_CONCURRENCY": "6"}) as sources:
+        assert sources.policies["api"].timeout_s == 15.0
+        assert sources.limits["api"]._value == 6  # noqa: SLF001 -- checking configured semaphore count
+        assert sources.policies["custom"].whole is True
+        assert sources.policies["custom"].sparse is True
+
+    vars_no_alert = variables(base_env, snapshot_root=False)
+    assert "SLACK_WEBHOOK" not in vars_no_alert.secrets
+    vars_with_alert = variables(base_env, snapshot_root=False, alerting=True)
+    assert "SLACK_WEBHOOK" in vars_with_alert.secrets
+    assert "ALERT_CHANNEL" in vars_with_alert.plain
