@@ -427,8 +427,9 @@ class Dataset:
         return frame(table), dropped
 
     def saved_table(self, data: pa.Table | pd.DataFrame) -> pa.Table:
-        """Rows a snapshot, layer or patch saved, as a canonical Arrow table: missing fields with defaults are filled."""
-        table, _ = conform(data, self.row, name=self.name, key=self.key, extra="ignore", missing="default", naive="in_zone")
+        """Restore canonical values. Recheck keys and declarative constraints, skip function validators on
+        stored fields (they may convert input units), and validate new fields filled from defaults."""
+        table, _ = conform(data, self.row, name=self.name, key=self.key, extra="ignore", missing="default", naive="in_zone", stored=True)
         return table
 
     def saved(self, data: pa.Table | pd.DataFrame) -> pd.DataFrame:

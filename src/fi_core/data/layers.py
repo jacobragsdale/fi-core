@@ -18,21 +18,22 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, cast
 
 import pandas as pd
 import pyarrow as pa
 import pyarrow.fs as pafs
 from pydantic import BaseModel, ConfigDict
 
+from fi_core import _arrow
 from fi_core.data.dataset import Dataset, Part, TablePart
 from fi_core.data.row import columns, convert_column, empty_table, frame, table_from_conformed, table_from_records
-from fi_core.data.source import TooManyRowsError
+from fi_core.data.source import Bind, TooManyRowsError
 from fi_core.errors import InvalidData
 from fi_core.files import read_file
 from fi_core.storage import Root
 
-__all__ = ["FOLDER_SUFFIXES", "Fetch", "FolderLayer", "Layer", "Patched", "Patches", "SnapshotLayer", "TableFetch", "answering", "first_date"]
+__all__ = ["FOLDER_SUFFIXES", "Fetch", "FolderLayer", "Layer", "Patched", "Patches", "SnapshotLayer", "TableFetch", "answering", "first_date", "select_portfolios"]
 
 type Fetch = Callable[[Dataset], Part]
 """Reads a dataset from a file through the run's loader, so it is validated and recorded as any load is."""
@@ -43,6 +44,19 @@ FOLDER_SUFFIXES = (".parquet", ".csv", ".jsonl", ".json")
 
 def _no_drops() -> pd.DataFrame:
     return pd.DataFrame({"reason": pd.Series([], dtype="str")})
+
+
+def select_portfolios(table: pa.Table, dataset: Dataset, portfolios: Bind | None) -> pa.Table:
+    if dataset.per is None or not isinstance(portfolios, tuple):
+        return table
+    if not portfolios:
+        return table.slice(0, 0)
+    wanted = convert_column(dataset.row, dataset.per, pa.array(list(portfolios)), name=dataset.name)
+    col: _arrow.Values = table.column(dataset.per)
+    if pa.types.is_dictionary(col.type) or pa.types.is_dictionary(wanted.type):
+        col = _arrow.cast_to(col, pa.string())
+        wanted = cast("pa.Array", _arrow.cast_to(wanted, pa.string()))
+    return table.filter(_arrow.fill_null(_arrow.is_in(col, wanted), value=False))
 
 
 class Layer(Protocol):
@@ -193,19 +207,19 @@ class Patches:
                 found.append((folder, upserts, deletes))
         return found
 
-    def apply_table(self, dataset: Dataset, table: pa.Table, *, as_of_date: date | None = None) -> pa.Table:
+    def apply_table(self, dataset: Dataset, table: pa.Table, *, as_of_date: date | None = None, portfolios: tuple[str, ...] | None = None) -> pa.Table:
         """Arrow-native patch application: validates patch columns (including key rules) without re-running
         `AfterValidator` on untouched rows, then re-checks `dataset.empty_rule` and `dataset.check`."""
         matches = self._folder_files(dataset)
         if not matches:
             return table
-        records = table.to_pylist()
+        records = select_portfolios(table, dataset, portfolios).to_pylist()
         entries: list[Patched] = []
         for folder, upserts, deletes in matches:
             upserted = deleted = 0
             try:
                 if upserts is not None:
-                    records, upserted = _upsert(dataset, records, read_file(upserts), where=upserts.location)
+                    records, upserted = _upsert(dataset, records, read_file(upserts), where=upserts.location, portfolios=portfolios)
                 if deletes is not None:
                     records, deleted = _delete(dataset, records, read_file(deletes), where=deletes.location)
             except InvalidData as error:
@@ -218,13 +232,13 @@ class Patches:
             self.applied.extend(entries)
         return patched
 
-    def apply(self, dataset: Dataset, rows: pd.DataFrame, *, as_of_date: date | None = None) -> pd.DataFrame:
+    def apply(self, dataset: Dataset, rows: pd.DataFrame, *, as_of_date: date | None = None, portfolios: tuple[str, ...] | None = None) -> pd.DataFrame:
         """`rows` with every patch of `dataset` applied, in folder order, validated strictly, and `empty_rule`/`check`
         re-checked."""
         if not self._folder_files(dataset):
             return rows
         table = table_from_conformed(rows, dataset.row, name=dataset.name)
-        return frame(self.apply_table(dataset, table, as_of_date=as_of_date))
+        return frame(self.apply_table(dataset, table, as_of_date=as_of_date, portfolios=portfolios))
 
 
 def _typed(dataset: Dataset, patch: pa.Table, *, where: str) -> dict[str, list[object]]:
@@ -249,17 +263,27 @@ def _key(record: Mapping[str, object], dataset: Dataset) -> tuple[object, ...]:
     return tuple(record[column] for column in dataset.key)
 
 
-def _upsert(dataset: Dataset, records: list[dict[str, object]], patch: pa.Table, *, where: str) -> tuple[list[dict[str, object]], int]:
+def _upsert(dataset: Dataset, records: list[dict[str, object]], patch: pa.Table, *, where: str, portfolios: tuple[str, ...] | None) -> tuple[list[dict[str, object]], int]:
     if not dataset.key:
         msg = f"{where}: {dataset.name} has no key, so a patch cannot match its rows"
         raise InvalidData(msg)
     values = _typed(dataset, patch, where=where)
     missing_non_null = [col.name for col in columns(dataset.row) if not col.nullable and col.name not in values]
+    selected = None
+    if dataset.per is not None and portfolios is not None:
+        selected = set(convert_column(dataset.row, dataset.per, pa.array(list(portfolios), type=pa.string()), name=dataset.name).to_pylist())
+    upserted = 0
     position = {_key(record, dataset): i for i, record in enumerate(records)}
     for j in range(patch.num_rows):
         change = {column: found[j] for column, found in values.items()}
         key_val = _key(change, dataset)
-        if (i := position.get(key_val)) is not None:
+        i = position.get(key_val)
+        if selected is not None and dataset.per is not None:
+            portfolio = change.get(dataset.per, records[i][dataset.per] if i is not None else None)
+            if portfolio not in selected:
+                continue
+        upserted += 1
+        if i is not None:
             records[i] = records[i] | change
         else:
             if missing_non_null:
@@ -267,7 +291,7 @@ def _upsert(dataset: Dataset, records: list[dict[str, object]], patch: pa.Table,
                 raise InvalidData(msg)
             position[key_val] = len(records)
             records.append(dict.fromkeys(dataset.row.model_fields) | change)
-    return records, int(patch.num_rows)
+    return records, upserted
 
 
 def _delete(dataset: Dataset, records: list[dict[str, object]], patch: pa.Table, *, where: str) -> tuple[list[dict[str, object]], int]:

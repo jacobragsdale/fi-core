@@ -1,6 +1,6 @@
 [project]
 name = "fi-core"
-version = "0.3.0"
+version = "0.3.1"
 description = "Shared data engine and runtime for trellis and job-framework: typed rows, datasets, loading, storage, files and logs"
 readme = "README.md"
 authors = [{ name = "Jacob Ragsdale", email = "jacobragsdale@pm.me" }]

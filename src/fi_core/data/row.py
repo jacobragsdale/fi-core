@@ -48,7 +48,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import numpy as np
 import pandas as pd
 import pyarrow as pa
-from pydantic import BaseModel, ConfigDict, StringConstraints, TypeAdapter, ValidationError
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, PlainValidator, StringConstraints, TypeAdapter, ValidationError, WrapValidator
 from pydantic.fields import FieldInfo
 
 from fi_core import _arrow
@@ -75,6 +75,7 @@ __all__ = [
     "empty",
     "empty_table",
     "frame",
+    "schema_key",
     "schema_with_key",
     "to_models",
 ]
@@ -460,7 +461,7 @@ def _bound_scalar(limit: object, kind: Kind, arrow_type: pa.DataType) -> pa.Scal
 
 
 def _decimal_scalar(value: Decimal, column_type: pa.Decimal128Type) -> pa.Scalar | None:
-    normalized = value.normalize()
+    normalized = value.normalize(Context(prec=max(MAX_PRECISION, len(value.as_tuple().digits))))
     _, digits, exponent = normalized.as_tuple()
     if not isinstance(exponent, int):  # pragma: no cover -- caller checked is_finite()
         return None
@@ -491,6 +492,18 @@ def arrow_schema(row: type[Row]) -> pa.Schema:
             meta["basis.agg"] = json.dumps(column.agg.to_wire(), sort_keys=True, separators=(",", ":"))
         fields.append(pa.field(column.name, column.arrow_type, nullable=column.nullable, metadata=meta or None))
     return pa.schema(fields)
+
+
+def schema_key(schema: pa.Schema) -> tuple[str, ...] | None:
+    """The ordered key saved by schema_with_key, or None if the file has no key metadata."""
+    raw = (schema.metadata or {}).get(b"fi.key")
+    if raw is None:
+        return None
+    parsed: object = json.loads(raw)
+    if isinstance(parsed, list) and all(isinstance(col, str) for col in parsed):
+        return tuple(str(col) for col in parsed)
+    msg = "fi.key metadata must be a list of column names"
+    raise ValueError(msg)
 
 
 def schema_with_key(schema: pa.Schema, key: Sequence[str]) -> pa.Schema:
@@ -591,7 +604,16 @@ class _MaskedInvalid(Exception):  # noqa: N818 -- internal: vectorized mask of i
 
 
 def conform(  # noqa: PLR0912 -- the pipeline's steps, in order
-    data: pa.Table | pd.DataFrame, row: type[Row], *, name: str, key: Sequence[str] = (), on_invalid: OnInvalid = "fail", extra: Extra = "forbid", missing: Missing = "fail", naive: Naive = "reject"
+    data: pa.Table | pd.DataFrame,
+    row: type[Row],
+    *,
+    name: str,
+    key: Sequence[str] = (),
+    on_invalid: OnInvalid = "fail",
+    extra: Extra = "forbid",
+    missing: Missing = "fail",
+    naive: Naive = "reject",
+    stored: bool = False,
 ) -> tuple[pa.Table, pd.DataFrame]:
     """`data` as a table in `arrow_schema(row)`, and the rows it dropped, as text with their `reason`.
 
@@ -602,6 +624,9 @@ def conform(  # noqa: PLR0912 -- the pipeline's steps, in order
     string over its `MaxLength`, a rule, a null in `key`, or a key another row shares. Under `fail`, any failing row
     raises `InvalidData`, listing the first rows and carrying all of them; under `drop`, they are left out. Messages
     name `name`, the column, and the row by its key."""
+    if on_invalid not in ("fail", "drop"):
+        msg = f"{name}: on_invalid must be 'fail' or 'drop', got {on_invalid!r}"
+        raise ValueError(msg)
     declared = columns(row)
     declared_names = frozenset(column.name for column in declared)
     if unknown_key := [column for column in key if column not in declared_names]:
@@ -636,7 +661,14 @@ def conform(  # noqa: PLR0912 -- the pipeline's steps, in order
     _check_limits(declared, converted, key, lambda i, c, why: _fail(failures, failed_cells, i, c, why))
     for column in declared:
         if column.rules:
-            converted[column.name] = _apply_rules(row, column, converted[column.name], lambda i, why, c=column.name: _fail(failures, failed_cells, i, c, why), in_key=column.name in key)
+            converted[column.name] = _apply_rules(
+                row,
+                column,
+                converted[column.name],
+                lambda i, why, c=column.name: _fail(failures, failed_cells, i, c, why),
+                in_key=column.name in key,
+                stored=stored and column.name in source.column_names,
+            )
     if key:
         _check_key(converted, key, failures)
     table = pa.Table.from_arrays([converted[column.name] for column in declared], schema=arrow_schema(row))
@@ -1019,9 +1051,16 @@ def _mask(values: _arrow.Values) -> np.ndarray:
 
 
 @functools.cache
-def _adapter(row: type[Row], name: str) -> TypeAdapter[list[object]]:
+def _adapter(row: type[Row], name: str, *, stored: bool) -> TypeAdapter[list[object]]:
     info = row.model_fields[name]
-    annotation = Annotated[info.annotation, *info.metadata] if info.metadata else info.annotation  # ty: ignore[invalid-type-form] -- built from the row's field at runtime
+    base, metadata, nullable = info.annotation, list(info.metadata), False
+    if stored:
+        # Saved values have already passed input converters, including those inside optional fields.
+        base, nullable, inner = _unwrap(base, f"{row.__name__}.{name}")
+        metadata = [rule for rule in (*inner, *metadata) if not isinstance(rule, AfterValidator | BeforeValidator | PlainValidator | WrapValidator)]
+    annotation = Annotated[base, *metadata] if metadata else base  # ty: ignore[invalid-type-form] -- built from the row's field at runtime
+    if nullable:
+        annotation = cast("type", annotation) | None
     return TypeAdapter(list[annotation], config=ConfigDict(allow_inf_nan=False))  # ty: ignore[invalid-type-form] -- built from the row's field at runtime
 
 
@@ -1054,11 +1093,11 @@ def _post_rule_length_error(column: Column, value: str) -> str:
     return f"String should have at most {column.max_length} {unit} (got {value!r})"
 
 
-def _apply_rules(row: type[Row], column: Column, values: pa.Array, fail: Callable[[int, str], None], *, in_key: bool = False) -> pa.Array:
+def _apply_rules(row: type[Row], column: Column, values: pa.Array, fail: Callable[[int, str], None], *, in_key: bool = False, stored: bool = False) -> pa.Array:
     """The field's pydantic rules over the column: a value that breaks one fails its row, and the validated values are
     the column, so a validator that transforms keeps working. Re-checks post-validator invariants (`is_finite`, aware
     datetime, `MaxLength`, Arrow type compatibility) so an `AfterValidator` cannot violate the Arrow contract."""
-    adapter = _adapter(row, column.name)
+    adapter = _adapter(row, column.name, stored=stored)
     python = values.to_pylist()
     try:
         validated: list[object] = list(adapter.validate_python(python))

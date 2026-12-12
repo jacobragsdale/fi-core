@@ -20,7 +20,7 @@ import threading
 import time
 from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
@@ -37,7 +37,7 @@ from fi_core import _arrow
 from fi_core.data._records import records_table
 from fi_core.data.dataset import Cursor, Dataset, Http, HttpClient, NextLink, Part, Provider, Query, TablePart
 from fi_core.data.graph import checked
-from fi_core.data.layers import Layer, Patched, Patches, TableFetch, answering
+from fi_core.data.layers import Layer, Patched, Patches, TableFetch, answering, select_portfolios
 from fi_core.data.row import columns, convert_column, empty_table, frame, table_from_conformed
 from fi_core.data.shadow import ShadowReport, ShadowRoute, failed, reconcile
 from fi_core.data.source import Bind, Columns, Source, TooManyRowsError, Transient
@@ -314,7 +314,7 @@ class Loader:
             raw_portfolios = plain.get(PORTFOLIOS)
             portfolio_ids = [str(item) for item in raw_portfolios] if isinstance(raw_portfolios, tuple) else None
             table, _ = _read_layer_table(layer, dataset, active, plain, portfolio_ids)
-            table = _cut_table(table, dataset, raw_portfolios) if dataset.per is not None else table
+            table = select_portfolios(table, dataset, raw_portfolios) if dataset.per is not None else table
             if active.reads is not None:
                 called = active.reads.get(dataset.name)
                 source = called.source if called is not None and called.source is not None and called.source.startswith("file:") else None
@@ -412,21 +412,63 @@ class Loader:
         return source == "file" or self.policies.get(source, Policy()).whole
 
     @contextmanager
+    def _slot(self, source: str) -> Generator[None]:
+        limit = self.limits.get(source)
+        if limit is not None:
+            # A sibling can cancel the group while we wait for another task's slot.
+            while not limit.acquire(timeout=min(self._left() or 0.1, 0.1)):
+                _skip_if_stopped()
+        try:
+            _skip_if_stopped()
+            self._left()
+            yield
+        finally:
+            if limit is not None:
+                limit.release()
+
+    @contextmanager
     def read_only(self, source: str) -> Generator[Loader]:
-        """A loader whose loads from `source` share one read-only transaction until the block ends, so reads that
-        depend on each other see one moment. The transaction holds one of the source's slots throughout."""
+        """Hold a slot for a real transaction. A no-op context still needs one slot per fetch."""
         if source in self.scoped:
             yield self
             return
+        with self._with_deadline()._transaction(source) as scoped:  # noqa: SLF001 -- same class
+            yield scoped
+
+    @contextmanager
+    def _transaction(self, source: str) -> Generator[Loader]:
+        policy = self.policies.get(source, Policy())
         start = time.perf_counter()
-        with self.limits.get(source) or nullcontext():
-            _skip_if_stopped()
-            with self._source(source, "a read-only transaction").read_only() as transaction:
-                log.info("began read-only transaction", extra={"source": source, "wait_ms": ms_since(start)})
-                yield replace(self, scoped={**self.scoped, source: transaction}, limits={name: limit for name, limit in self.limits.items() if name != source})
+        with ExitStack() as stack:
+            slots = stack.enter_context(ExitStack())
+            for attempt in range(policy.retries + 1):
+                try:
+                    slots.enter_context(self._slot(source))
+                    original = self._source(source, "a read-only transaction")
+                    transaction = stack.enter_context(original.read_only())
+                    break
+                except Transient as error:
+                    slots.close()
+                    if attempt >= policy.retries:
+                        msg = f"{source} failed {attempt + 1} times opening a read-only transaction: {error}"
+                        raise Unavailable(msg) from error
+                    self._pause(max(self.wait(attempt), error.retry_after_s or 0.0))
+            else:
+                msg = "retries must be non-negative"
+                raise ValueError(msg)
+            self._left()
+            log.info("began read-only transaction", extra={"source": source, "wait_ms": ms_since(start)})
+            limits = self.limits
+            if transaction is original:
+                slots.close()
+            else:
+                limits = {name: limit for name, limit in self.limits.items() if name != source}
+            yield replace(self, scoped={**self.scoped, source: transaction}, limits=limits)
 
     def _load_resolved_table(self, dataset: Dataset, binds: Mapping[str, Bind], *, provider: str | None, record: bool) -> TablePart:
         """Every batch of `dataset` for `binds` as Arrow, then `Dataset.finish_table`."""
+        if dataset.per is not None and binds.get(PORTFOLIOS) == ():
+            return empty_table(dataset.row), _no_drops()
         listed = binds.get(dataset.batch_on) if dataset.batch_on is not None else None
         if not isinstance(listed, tuple):
             return dataset.finish_table([self.fetch_table(dataset, binds, provider=provider, record=record)], _as_of(binds))
@@ -484,7 +526,7 @@ class Loader:
         fetched_at: datetime | None = None
         while True:
             start = time.perf_counter()
-            with self.limits.get(spec.source) or nullcontext():
+            with self._slot(spec.source):
                 logged["wait_ms"] = ms_since(start)
                 _skip_if_stopped()
                 if fetched_at is None:
@@ -516,8 +558,8 @@ class Loader:
         read = DatasetRead(source=f"file:{spec.query}" if spec.source == "file" else spec.source, provider=provider, fetched_at=fetched_at, retries=attempt)
         with timed(log, "validated", dataset=dataset.name):
             validated, dropped = dataset.validate_table(table)
-        if defer_cut:
-            validated = _cut_table(validated, dataset, batch)
+        if defer_cut or not self.whole(spec.source):
+            validated = select_portfolios(validated, dataset, batch)
         return (validated, dropped), read
 
     def _left(self) -> float | None:
@@ -678,19 +720,6 @@ def _filter_whole_per(table: pa.Table, dataset: Dataset, batch: tuple[object, ..
     return table.filter(mask), False
 
 
-def _cut_table(table: pa.Table, dataset: Dataset, portfolios: Bind | None) -> pa.Table:
-    if dataset.per is None or not isinstance(portfolios, tuple):
-        return table
-    if not portfolios:
-        return table.slice(0, 0)
-    wanted = convert_column(dataset.row, dataset.per, pa.array(list(portfolios)), name=dataset.name)
-    col: _arrow.Values = table.column(dataset.per)
-    if pa.types.is_dictionary(col.type) or pa.types.is_dictionary(wanted.type):
-        col = _arrow.cast_to(col, pa.string())
-        wanted = cast("pa.Array", _arrow.cast_to(wanted, pa.string()))
-    return table.filter(_arrow.fill_null(_arrow.is_in(col, wanted), value=False))
-
-
 def _read_layer_table(layer: Layer, dataset: Dataset, loader: Loader, binds: Mapping[str, Bind], portfolios: Sequence[str] | None) -> TablePart:
     """Read `dataset` from `layer` Arrow-natively when supported, keeping `FolderLayer` whole-file validation before slicing."""
     layer_binds = {key: value for key, value in binds.items() if key != PORTFOLIOS}
@@ -773,7 +802,7 @@ def load_all(
 ) -> Loaded:
     """Every dataset, by name, each starting as soon as the datasets its needs read have landed, independent ones at
     once, within each source's limit, and the whole within the loader's `deadline_s`. `scope` is the run's binds;
-    `portfolios`, the ids datasets with `per` are read in batches of (`None` leaves layer reads unfiltered, `()` asks
+    `portfolios`, the ids datasets with `per` are read in batches of (`None` leaves reads unfiltered, `()` asks
     for zero portfolios); `loaded`, datasets already landed, which are not read again. A dataset a layer has is read
     from the first that has it, whole; `patches` apply to each dataset as it lands.
 
@@ -787,22 +816,32 @@ def load_all(
     if patches is not None:
         patches.check(list(by_name))
     layered = answering([*layers, *loader.layers], {name: dataset for name, dataset in by_name.items() if name not in loaded})
-    end = time.monotonic() + loader.deadline_s if loader.deadline_s is not None else loader.end
+    end = loader._with_deadline().end  # noqa: SLF001 -- loader implementation
     loader = replace(loader, reads=Reads(), end=end)
     portfolio_filter: tuple[str, ...] | None = tuple(dict.fromkeys(portfolios)) if portfolios is not None else None
     ids: tuple[str, ...] = portfolio_filter if portfolio_filter is not None else ()
     land = _Landing(loader, patches, layered, dict(scope), portfolio_filter, fresh=fresh)
-    shared = [d for d in by_name.values() if d.name not in loaded and d.per is not None and not d.needs and d.name not in layered and not loader.caches(d, fresh=fresh)]
+    shared = [
+        d for d in by_name.values() if d.name not in loaded and portfolio_filter is not None and d.per is not None and not d.needs and d.name not in layered and not loader.caches(d, fresh=fresh)
+    ]
     groups: dict[tuple[str, int | None], list[Dataset]] = {}
     for dataset in shared:
         groups.setdefault((loader.resolve(dataset)[1].source, loader.batch_size(dataset)), []).append(dataset)
     batch_specs = [(members, batch) for members in groups.values() for batch in loader.batches(members[0], ids)]
-    pool_size = max(1, len(by_name) + len(batch_specs))
+    pool_size = max(1, len(by_name) + min(len(batch_specs), _MAX_BATCH_WORKERS))
     with timed(log, "loaded data", scope=brief(scope), portfolios=len(ids)), TaskGroup(end=end, deadline_s=loader.deadline_s, max_workers=pool_size) as group:
-        futures: dict[str, Future[_LandedPart]] = {
-            name: _done((table_from_conformed(part[0], by_name[name].row, name=name) if name in by_name else pa.Table.from_pandas(part[0], preserve_index=False), part[0], part[1]))
-            for name, part in loaded.items()
-        }
+        futures: dict[str, Future[_LandedPart]] = {}
+        for name, (original, dropped_rows) in loaded.items():
+            rows = original
+            if name in by_name:
+                dataset = by_name[name]
+                table = table_from_conformed(rows, dataset.row, name=name)
+                if dataset.per is not None and portfolio_filter is not None:
+                    table = select_portfolios(table, dataset, portfolio_filter)
+                    rows = frame(table)
+            else:
+                table = pa.Table.from_pandas(rows, preserve_index=False)
+            futures[name] = _done((table, rows, dropped_rows))
         batches = [(members, group.submit(_load_batch, loader, members, {**scope, PORTFOLIOS: batch})) for members, batch in batch_specs]
         for dataset in shared:
             futures[dataset.name] = group.submit(land.assembled, dataset, [future for members, future in batches if dataset in members])
@@ -887,7 +926,7 @@ class _Landing:
         start = time.perf_counter()
         if dataset.name in self.layered:
             table, dropped = _read_layer_table(self.layered[dataset.name], dataset, self.loader, self.scope, self.portfolios)
-            return self._landed(dataset, (_cut_table(table, dataset, self.portfolios), dropped), start)
+            return self._landed(dataset, (select_portfolios(table, dataset, self.portfolios), dropped), start)
         binds: dict[str, Bind] = dict(self.scope)
         for need, fill in dataset.fills.items():
             try:
@@ -895,8 +934,8 @@ class _Landing:
             except Exception as error:
                 error.add_note(f"while filling need {need} of dataset {dataset.name} from {fill!r}")
                 raise
-        if dataset.batch_on == PORTFOLIOS:
-            binds[PORTFOLIOS] = self.portfolios if self.portfolios is not None else ()
+        if dataset.per is not None and self.portfolios is not None:
+            binds[PORTFOLIOS] = self.portfolios
         part = self.loader._cached_table(dataset, binds, lambda: self.loader._load_resolved_table(dataset, binds, provider=None, record=True), fresh=self.fresh)  # noqa: SLF001 -- the module's own helper
         return self._landed(dataset, part, start, shadow_binds=binds)
 
@@ -915,7 +954,7 @@ class _Landing:
         if shadow_binds is not None and self.loader.shadow_route(dataset) is not None:
             shadow = self._shadowed(dataset, frame(table), shadow_binds)
         if self.patches is not None:
-            table = self.patches.apply_table(dataset, table, as_of_date=as_of)
+            table = self.patches.apply_table(dataset, table, as_of_date=as_of, portfolios=self.portfolios)
         rows = frame(table)
         layer = self.layered.get(dataset.name)
         called = self.loader.reads.get(dataset.name) if self.loader.reads else None

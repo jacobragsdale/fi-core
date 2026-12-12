@@ -23,6 +23,7 @@ from fi_core.auth import KeyVaultEnviron, resolve_environ
 from fi_core.data.dataset import Dataset, Http, Provider, sql_binds
 from fi_core.data.layers import FolderLayer, Layer, Patches, SnapshotLayer, first_date
 from fi_core.data.loader import Cache, DatasetRead, LoadBind, Loader, Reads, load_all
+from fi_core.data.row import frame
 from fi_core.data.shadow import ShadowReport, ShadowRoute
 from fi_core.data.source import Bind
 from fi_core.diff import Tolerance
@@ -98,7 +99,7 @@ class Session:
         self._base_dir = Path.cwd() if base_dir is None else base_dir
         raw_env = os.environ if environ is None else environ
         self._merged_environ: Mapping[str, str]
-        if isinstance(raw_env, KeyVaultEnviron) and env_file is None:
+        if environ is not None and env_file is None:
             self._merged_environ, self._env_base = raw_env, self._base_dir
             from_env_file = False
         else:
@@ -152,22 +153,7 @@ class Session:
         **needs: LoadBind,
     ) -> pd.DataFrame:
         """Load one standalone `Dataset` as a validated pandas `DataFrame`."""
-        self._check_open()
-        _validate_needs(dataset, needs)
-        layers = [*_build_layers(data, self._base_dir), *self._loader.layers] if data is not None else self._loader.layers
-        patch = _build_patches(patches, self._base_dir) if patches is not None else self._patches
-        binds = _assemble_binds(as_of=as_of, portfolios=portfolios, scope=scope, needs=needs, layers=layers)
-        reads = Reads()
-        loader = self._scoped_loader(dataset, layers=layers, provider=provider, reads=reads)
-        _check_sql_binds(dataset, loader, binds, layers=layers, environment=self._environment, base_dir=self._base_dir)
-        result = loader.load(dataset, fresh=fresh, **binds)
-        with self._lock:
-            self._last_read = reads.get(dataset.name)
-        if patch is not None:
-            patch.check([dataset.name])
-            resolved_date = binds.get("as_of_date")
-            result = patch.apply(dataset, result, as_of_date=resolved_date if isinstance(resolved_date, date) else None)
-        return result
+        return frame(self.load_arrow(dataset, as_of=as_of, portfolios=portfolios, provider=provider, data=data, patches=patches, scope=scope, fresh=fresh, **needs))
 
     def load_arrow(
         self,
@@ -197,7 +183,7 @@ class Session:
         if patch is not None:
             patch.check([dataset.name])
             resolved_date = binds.get("as_of_date")
-            table = patch.apply_table(dataset, table, as_of_date=resolved_date if isinstance(resolved_date, date) else None)
+            table = patch.apply_table(dataset, table, as_of_date=resolved_date if isinstance(resolved_date, date) else None, portfolios=tuple(portfolios) if portfolios is not None else None)
         return table
 
     def load_many(
@@ -218,6 +204,12 @@ class Session:
         patch = _build_patches(patches, self._base_dir) if patches is not None else self._patches
         merged_scope = _build_scope(as_of=as_of, scope=scope, layers=all_layers)
         normalized = {key: (ds if ds.name else replace(ds, name=key)) for key, ds in datasets.items()}
+        names: dict[str, str] = {}
+        for alias, ds in normalized.items():
+            previous = names.setdefault(ds.name, alias)
+            if previous != alias and normalized[previous] is not ds:
+                msg = f"conflicting dataset {ds.name!r} for aliases {previous!r} and {alias!r}"
+                raise ValueError(msg)
         result = load_all(
             self._loader, {ds.name: ds for ds in normalized.values()}, merged_scope, portfolios=tuple(portfolios) if portfolios is not None else None, layers=extra_layers, patches=patch, fresh=fresh
         )

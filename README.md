@@ -42,6 +42,14 @@ prices = frame(table)  # one fixed pandas mapping, the same everywhere
 masks, runs pydantic only on columns that declare rules, and finds each failing row by bisection. `fail` raises
 `InvalidData` naming the rows; `drop` returns them with their reasons.
 
+A snapshot stores values after input conversion. `Dataset.saved_table` checks types, keys and declarative
+constraints such as `Field(gt=0)`. It skips function validators on stored fields, including validators that
+only reject values. Otherwise a rate converted from percent to a fraction could be divided by 100 a second
+time on replay. New fields filled from defaults still run their validators.
+
+For datasets declared with `per`, omitting `portfolios` leaves reads unfiltered. Passing `portfolios=[]`
+selects zero rows, including when a different column controls batching. Patches respect the selection.
+
 ## Modules
 
 | Module | What it holds | I/O |

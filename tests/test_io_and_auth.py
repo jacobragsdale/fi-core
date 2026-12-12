@@ -93,6 +93,8 @@ def test_io_load_load_arrow_load_many_session_explain_and_guards(tmp_path: Path)
     assert set(many) == {"positions", "scores"}
     assert list(many["positions"]["portfolio_id"]) == ["P1"]
 
+    with pytest.raises(ValueError, match=r"positions.*before.*after"):
+        io.load_many({"before": positions.file(tmp_path / "before.csv"), "after": positions.file(tmp_path / "after.csv")})
     # Notebook-style session (manual close across cells)
     sess = io.session(data=fixture)
     try:

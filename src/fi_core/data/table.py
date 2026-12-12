@@ -17,12 +17,13 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Literal, Protocol, assert_never
 
+import numpy as np
 import pyarrow as pa
 
 from fi_core import _arrow
 from fi_core.data.row import Column, Kind, Row, columns
 
-__all__ = ["DestColumn", "Destination", "Dialect", "Table", "TableSpec", "Within", "Writer", "check_table", "check_values", "quoted"]
+__all__ = ["DestColumn", "Destination", "Dialect", "Table", "TableSpec", "Within", "Writer", "check_table", "check_values", "delete_mask", "quoted", "uncovered_rows"]
 
 type Dialect = Literal["mssql", "oracle", "parquet"]
 
@@ -290,3 +291,37 @@ def _number(value: object) -> Decimal:
         case _:
             msg = f"{value!r} is not a number"
             raise TypeError(msg)
+
+
+def _plain(values: pa.ChunkedArray) -> _arrow.Values:
+    return _arrow.cast_to(values, values.type.value_type) if pa.types.is_dictionary(values.type) else values
+
+
+def _matches(table: pa.Table, other: pa.Table, on: Sequence[str]) -> pa.ChunkedArray:
+    """For each row of `table`, whether its `on` values equal those of a row of `other`; a null equals nothing."""
+    names = list(on)
+    numbered = pa.table({**{column: _plain(table[column]) for column in names}, "#": pa.array(np.arange(len(table)), pa.int64())})
+    hits = numbered.join(pa.table({column: _plain(other[column]) for column in names}), keys=names, join_type="left semi")["#"]
+    return pa.chunked_array([pa.array(np.isin(np.arange(len(table)), hits.to_numpy()))])
+
+
+def delete_mask(table: pa.Table, *, within: Within | None = None, matching: pa.Table | None = None) -> _arrow.Values:
+    """Rows selected by a half-open range and matching keys. A null matches nothing."""
+    if within is None:
+        if matching is not None:
+            return _matches(table, matching, matching.column_names)
+        return pa.array(np.ones(len(table), dtype=bool))
+    values = table[within.column]
+    after_start = _arrow.greater_equal(values, pa.scalar(within.start, values.type))
+    before_end = _arrow.less(values, pa.scalar(within.end, values.type))
+    mask = _arrow.fill_null(_arrow.and_(after_start, before_end), value=False)
+    if matching is not None:
+        mask = _arrow.and_(mask, _matches(table, matching, matching.column_names))
+    return mask
+
+
+def uncovered_rows(rows: pa.Table, *, within: Within | None = None, matching: pa.Table | None = None) -> pa.Table:
+    """Inserted rows a second application of this delete would leave behind."""
+    if not len(rows):
+        return rows
+    return rows.filter(_arrow.invert(delete_mask(rows, within=within, matching=matching)))

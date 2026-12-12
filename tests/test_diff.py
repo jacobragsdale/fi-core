@@ -397,3 +397,23 @@ def test_an_int_past_two_to_the_53_stays_exact_beside_an_added_row() -> None:
 
     assert found.columns == {"n": 1}
     assert found.diffs[found.diffs["kind"] == "changed"][["before", "after"]].iloc[0].tolist() == [str(2**53 + 1), str(2**53 + 3)]
+
+
+def test_empty_composite_keys_and_exact_decimal_boundaries() -> None:
+    blank = pd.DataFrame({name: pd.Series(dtype="str") for name in KEY})
+    assert diff_frames(blank, blank, key=KEY).same
+
+    def prices(first: str) -> pd.DataFrame:
+        return pd.DataFrame({"id": ["A", "B"], "price": pd.Series([Decimal(first), None], dtype=pd.ArrowDtype(pa.decimal128(20, 2)))})
+
+    assert diff_frames(prices("1.00"), prices("1.01"), key=["id"], atol=0.01).same
+    assert diff_frames(prices("1.00").astype(object), prices("1.01").astype(object), key=["id"], atol=0.01).same
+    assert diff_frames(prices("1000000000000000.00"), prices("1000000000000000.01"), key=["id"], atol=0.001).changed == 1
+
+
+def test_decimal_tolerance_is_symmetric_across_a_float_schema_change() -> None:
+    prices = pd.Series([Decimal("100.00"), Decimal("2.50"), Decimal("1000000000000000.01"), None], dtype=pd.ArrowDtype(pa.decimal128(20, 2)))
+    exact = pd.DataFrame({"id": range(4), "price": prices})
+    floats = exact.assign(price=[100.0, 2.500001, 1e15, float("nan")])
+    for left, right in ((exact, floats), (floats, exact)):
+        assert diff_frames(left, right, key=["id"], atol=1e-6).changed == 1

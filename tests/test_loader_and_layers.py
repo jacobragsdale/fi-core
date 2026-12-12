@@ -783,7 +783,7 @@ def test_more_rows_than_max_rows_is_refused_and_limits_reach_the_source() -> Non
 def test_loaded_datasets_are_not_read_again() -> None:
     db = database()
     given: Part = (pd.DataFrame({"portfolio_id": ["P9"], "item_id": ["C"], "qty": [1]}), pd.DataFrame({"reason": pd.Series([], dtype="str")}))
-    loaded = run(Loader({"db": db}), HOLDINGS_SET, PRICED.given(item_ids=HOLDINGS_SET["item_id"]), loaded={"holdings": given})
+    loaded = load_all(Loader({"db": db}), {"holdings": HOLDINGS_SET, "priced": PRICED.given(item_ids=HOLDINGS_SET["item_id"])}, SCOPE, loaded={"holdings": given})
     assert db.queries() == ["prices"]
     assert db.calls[0].binds["item_ids"] == ("C",)
     assert loaded.frames["holdings"] is given[0]
@@ -1164,3 +1164,54 @@ def test_fetched_at_read_only_short_circuit_layer_reads_naive_clock_batches_and_
     file_loader = Loader({"file": FileSource()})
     assert file_loader.load(ih_ds.file(tmp_path / "ih.csv"), portfolios=["1"])["item_id"].tolist() == ["A"]
     assert Loader({"file": FileSource()}, layers=[FolderLayer(Root.at(tmp_path))]).load(ih_ds, portfolios=["1"])["item_id"].tolist() == ["A"]
+
+
+def test_snapshot_validates_keys_and_limits_without_repeating_conversion() -> None:
+    class Rate(Row):
+        code: str
+        rate: Annotated[float, AfterValidator(lambda x: x / 100)]
+        spread: Annotated[float, AfterValidator(lambda x: x / 100), Field(gt=0)] | None = None
+        qty: Annotated[int, Field(gt=0)] = 1
+
+    ds = Dataset("rates", Rate, key=("code",), source="db", query="rates")
+    table, _ = ds.validate_table(pa.table({"code": ["A"], "rate": [5.0], "spread": [2.0], "qty": [1]}))
+    assert ds.saved_table(table.drop(["qty"])).equals(table)
+    with pytest.raises(InvalidData):
+        ds.saved_table(pa.table({"code": ["A"], "rate": [5.0], "spread": [-2.0]}))
+    with pytest.raises(InvalidData):
+        ds.saved_table(pa.concat_tables([table, table]))
+    with pytest.raises(InvalidData):
+        ds.saved_table(pa.table({"code": ["A"], "rate": [5.0], "qty": [0]}))
+
+
+@pytest.mark.parametrize("ids", [("P1",), ()])
+def test_patch_cannot_expand_selected_portfolios(tmp_path: Path, ids: tuple[str, ...]) -> None:
+    (tmp_path / "holdings.csv").write_text("portfolio_id,item_id,qty\nP9,Z,3\n")
+    patches = Patches([Root.at(tmp_path)])
+    found = run(Loader({"db": database()}), HOLDINGS_SET, portfolios=ids, patches=patches)
+    assert patches.applied[0].upserted == 0
+    assert set(found.frames["holdings"].portfolio_id) == set(ids)
+
+
+def test_portfolio_selection_independent_of_batch_key() -> None:
+    db = FakeSource(lambda _q, _b: pa.table({"portfolio_id": ["P1", "P2"], "item_id": ["B", "B"], "qty": [1, 2]}))
+    ds = replace(HOLDINGS_SET, needs={"ids": list[str]}, batch_on="ids").given(ids=compute(list, scope("wanted")))
+    loaded = load_all(Loader({"db": db}), {"holdings": ds}, {"wanted": ("B",)}, portfolios=["P1"])
+    assert db.calls[0].binds["portfolios"] == ("P1",)
+    assert loaded.frames["holdings"].portfolio_id.tolist() == ["P1"]
+    assert load_all(Loader({"db": db}), {"holdings": ds}, {"wanted": ("B",)}, portfolios=()).frames["holdings"].empty
+    assert len(db.calls) == 1
+
+
+def test_preloaded_rows_obey_explicit_empty_selection() -> None:
+    given = HOLDINGS_SET.validate(pa.table({"portfolio_id": ["P1"], "item_id": ["C"], "qty": [1]}))
+    result = run(Loader({}), HOLDINGS_SET, loaded={"holdings": given}, portfolios=())
+    assert result.frames["holdings"].empty
+
+
+def test_slot_wait_expires_before_io() -> None:
+    db = database()
+    limited = Loader({"db": db}, limits={"db": threading.Semaphore(0)}, deadline_s=0.02)
+    with pytest.raises(Unavailable, match="deadline"):
+        limited.load(PRICES_SET)
+    assert not db.calls

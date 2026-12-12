@@ -13,7 +13,7 @@ from collections import Counter
 from collections.abc import Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import Literal
 
 import numpy as np
@@ -90,6 +90,8 @@ def diff_frames(before: pd.DataFrame, after: pd.DataFrame, *, key: Sequence[str]
         if (repeated := frame.duplicated(on, keep=False)).any():
             msg = f"{side} repeats keys ({', '.join(on)}), e.g. {_json(_record(frame.loc[repeated, on].iloc[0]))}"
             raise ValueError(msg)
+    if not len(before) and not len(after):
+        return FrameDiff(0, 0, 0, 0, 0, 0)
     merged = _comparable(before).merge(_comparable(after), on=on, how="outer", suffixes=("", "\x00after"), indicator="\x00merge", validate="one_to_one")
     removed, added, both = merged[merged["\x00merge"] == "left_only"], merged[merged["\x00merge"] == "right_only"], merged[merged["\x00merge"] == "both"]
     values = [str(column) for column in before.columns if column not in on]
@@ -153,7 +155,20 @@ def _tolerance(tolerance: Tolerance, column: str) -> float:
 def _same(left: pd.Series, right: pd.Series, *, atol: float, rtol: float) -> np.ndarray:
     both_null = (left.isna() & right.isna()).to_numpy(dtype=bool)
     numeric = pd.api.types.is_float_dtype(left.dtype) or (isinstance(left.dtype, pd.ArrowDtype) and left.dtype.kind == "f")
-    if (atol or rtol) and (numeric or _is_decimal(left)):
+    if (atol or rtol) and (_is_decimal(left) or _is_decimal(right)):
+        absolute, relative = Decimal(str(atol)), Decimal(str(rtol))
+        # Decimal128 values and a float tolerance can have very different exponents.
+        # Never round a price or subtract it in binary floating point.
+        with localcontext(prec=768):
+            return np.fromiter(
+                (
+                    abs(a - b) <= absolute + relative * max(abs(a), abs(b)) if isinstance(a, Decimal) and isinstance(b, Decimal) else missing
+                    for a, b, missing in zip(_decimal_values(left), _decimal_values(right), both_null, strict=True)
+                ),
+                dtype=bool,
+                count=len(left),
+            )
+    if (atol or rtol) and numeric:
         a, b = left.astype("float64").to_numpy(), right.astype("float64").to_numpy()
         with np.errstate(invalid="ignore", over="ignore"):
             close = (a == b) | (np.isfinite(a) & np.isfinite(b) & (np.abs(a - b) <= atol + rtol * np.maximum(np.abs(a), np.abs(b))))
@@ -162,7 +177,16 @@ def _same(left: pd.Series, right: pd.Series, *, atol: float, rtol: float) -> np.
     return both_null | equal
 
 
+def _decimal_values(series: pd.Series) -> Iterable[object]:
+    """Preserve decimal precision in both directions when the other schema uses floats or integers."""
+    if _is_decimal(series):
+        return series
+    return (Decimal(str(value)) if isinstance(value, int | float | np.integer | np.floating) and not isinstance(value, bool) and np.isfinite(value) else None for value in series)
+
+
 def _is_decimal(series: pd.Series) -> bool:
+    if pd.api.types.is_object_dtype(series.dtype):
+        return pd.api.types.infer_dtype(series, skipna=True) == "decimal"
     return isinstance(series.dtype, pd.ArrowDtype) and str(series.dtype.pyarrow_dtype).startswith("decimal")
 
 

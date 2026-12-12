@@ -30,7 +30,6 @@ from pathlib import Path
 from typing import Literal, cast
 from zoneinfo import ZoneInfo
 
-import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.fs as pafs
@@ -41,7 +40,7 @@ from fi_core.data._records import records_table
 from fi_core.data.dataset import Http
 from fi_core.data.row import Row, arrow_schema, columns
 from fi_core.data.source import Bind, SourceConfig
-from fi_core.data.table import DestColumn, TableSpec, Within
+from fi_core.data.table import DestColumn, TableSpec, Within, delete_mask
 from fi_core.errors import InvalidData, NotReady
 from fi_core.storage import Root, held
 
@@ -313,13 +312,7 @@ class ParquetTable:
         table = self.read()
         if not len(table):
             return 0
-        doomed: _arrow.Values = pa.chunked_array([pa.array(np.ones(len(table), dtype=bool))])
-        if within is not None:
-            kind = self.schema.field(within.column).type
-            after_start = _arrow.greater_equal(table[within.column], pa.scalar(within.start, kind))
-            doomed = _arrow.fill_null(_arrow.and_(after_start, _arrow.less(table[within.column], pa.scalar(within.end, kind))), value=False)
-        if matching is not None:
-            doomed = _arrow.and_(doomed, _matches(table, matching, matching.column_names))
+        doomed = delete_mask(table, within=within, matching=matching)
         kept = table.filter(_arrow.invert(doomed))
         deleted = len(table) - len(kept)
         if deleted == 0:
@@ -333,7 +326,7 @@ class ParquetTable:
         if not len(casted):
             return 0
         table = self.read()
-        self._write(pa.concat_tables([table.filter(_arrow.invert(_matches(table, casted, key))), casted]))
+        self._write(pa.concat_tables([table.filter(_arrow.invert(delete_mask(table, matching=casted.select(key)))), casted]))
         return len(casted)
 
     def insert_new(self, rows: pa.Table) -> int:
@@ -342,7 +335,7 @@ class ParquetTable:
         if not len(casted):
             return 0
         table = self.read()
-        new = casted.filter(_arrow.invert(_matches(casted, table, key)))
+        new = casted.filter(_arrow.invert(delete_mask(casted, matching=table.select(key))))
         if not len(new):
             return 0
         self._write(pa.concat_tables([table, new]))
@@ -383,14 +376,6 @@ def _plain_type(kind: pa.DataType) -> pa.DataType:
 
 def _plain(values: pa.ChunkedArray) -> _arrow.Values:
     return _arrow.cast_to(values, values.type.value_type) if pa.types.is_dictionary(values.type) else values
-
-
-def _matches(table: pa.Table, other: pa.Table, on: Sequence[str]) -> pa.ChunkedArray:
-    """For each row of `table`, whether its `on` values equal those of a row of `other`; a null equals nothing."""
-    names = list(on)
-    numbered = pa.table({**{column: _plain(table[column]) for column in names}, "#": pa.array(np.arange(len(table)), pa.int64())})
-    hits = numbered.join(pa.table({column: _plain(other[column]) for column in names}), keys=names, join_type="left semi")["#"]
-    return pa.chunked_array([pa.array(np.isin(np.arange(len(table)), hits.to_numpy()))])
 
 
 def _check_table_name(name: str) -> str:
