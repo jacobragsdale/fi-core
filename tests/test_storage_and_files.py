@@ -1,29 +1,27 @@
 """`fi_core.storage.Root` on local disk, its Azure Data Lake guards without a network, and `fi_core.files`' source and
 writers."""
 
+import csv
 import io
 import json
-import os
-import threading
-import time
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal, override
 
 import pandas as pd
 import pyarrow as pa
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import pytest
-from openpyxl import load_workbook
+from openpyxl import Workbook
 
 from fi_core.data import Precision, Row, Zone, arrow_schema, conform
-from fi_core.data.dataset import Http
+from fi_core.data.dataset import FileQuery
 from fi_core.data.table import Within
 from fi_core.errors import InvalidData, NotReady
 from fi_core.files import FileSource, ParquetDestination, ParquetTable, ParquetWriter, read_file, write_file
-from fi_core.storage import Root, held
+from fi_core.storage import Root, _normalize_path, _parent_of
 
 # Root
 
@@ -78,47 +76,6 @@ def test_delete_and_move(tmp_path: Path) -> None:
     (root / "d").make_dir()
     (root / "d").delete_dir()
     assert root.children() == []
-
-
-def test_a_held_lock_names_its_holder_and_is_gone_after_the_block(tmp_path: Path) -> None:
-    lock = Root.at(tmp_path / "run" / "publish.lock")
-
-    with held(lock):
-        assert f"pid {os.getpid()}" in lock.read_bytes().decode()
-
-    assert not lock.exists()
-
-
-def test_a_second_holder_is_refused_naming_the_first_and_the_file_and_leaves_the_lock_held(tmp_path: Path) -> None:
-    lock = Root.at(tmp_path / "publish.lock")
-
-    with held(lock):
-        with pytest.raises(FileExistsError, match=rf"is held by host .+, pid {os.getpid()}, since .+: check that process, and delete the file if it is gone") as refused, held(lock):
-            pytest.fail("a held lock was taken twice")
-        assert str(refused.value).startswith(lock.location)
-        assert lock.exists()
-
-    assert not lock.exists()
-
-
-def test_a_lock_is_released_when_its_block_raises(tmp_path: Path) -> None:
-    lock = Root.at(tmp_path / "publish.lock")
-
-    with pytest.raises(LookupError), held(lock):
-        raise LookupError
-
-    assert not lock.exists()
-
-
-def test_a_lock_on_a_root_without_exclusive_create_checks_then_writes(tmp_path: Path) -> None:
-    lock = Root(pafs.SubTreeFileSystem(tmp_path.as_posix(), pafs.LocalFileSystem()), "runs/publish.lock", "abfs://contoso/runs/publish.lock")
-
-    with held(lock):
-        assert (tmp_path / "runs" / "publish.lock").read_text(encoding="utf-8").startswith("host ")
-        with pytest.raises(FileExistsError, match=r"^abfs://contoso/runs/publish\.lock is held by host "), held(lock):
-            pass
-
-    assert not lock.exists()
 
 
 @pytest.mark.parametrize("url", ["abfs://container@account/runs", "abfss://container@account/runs?credential_kind=cli"])
@@ -194,7 +151,7 @@ def test_an_unknown_suffix_is_refused(tmp_path: Path) -> None:
 
 
 def test_parquet_reads_as_written_and_a_bind_fills_the_path(tmp_path: Path) -> None:
-    write_file(Root.at(tmp_path) / "2026-01-02" / "h.parquet", holdings(), Holding)
+    write_file(Root.at(tmp_path) / "2026-01-02" / "h.parquet", holdings())
     table = FileSource(str(tmp_path)).fetch("{as_of_date}/h.parquet", {"as_of_date": date(2026, 1, 2)})
     assert table.equals(holdings())
 
@@ -226,11 +183,6 @@ def test_a_missing_fixed_file_is_an_os_error(tmp_path: Path) -> None:
         FileSource(str(tmp_path)).fetch("h.csv", {"as_of_date": date(2026, 1, 2)})
 
 
-def test_a_file_source_refuses_an_http_query(tmp_path: Path) -> None:
-    with pytest.raises(TypeError, match="reads a path"):
-        FileSource(str(tmp_path)).fetch(Http("https://api.contoso.com/holdings"), {})
-
-
 def test_locate_keeps_the_root_query_and_adds_the_sign_in() -> None:
     source = FileSource("abfs://c@acct.dfs.core.windows.net/feeds?sig=SECRET", credential_kind="cli")
     root = source.locate("2026-01-02/h.csv")
@@ -250,14 +202,14 @@ def test_read_only_is_the_source_itself(tmp_path: Path) -> None:
 @pytest.mark.parametrize("suffix", [".parquet", ".csv", ".json", ".jsonl"])
 def test_write_file_round_trips_through_conform(tmp_path: Path, suffix: str) -> None:
     target = Root.at(tmp_path) / f"h{suffix}"
-    write_file(target, holdings(), Holding)
+    write_file(target, holdings())
     again, dropped = conform(read_file(target), Holding, name="holdings")
     assert again.equals(holdings())
     assert dropped.empty
 
 
 def test_json_writes_decimals_as_text(tmp_path: Path) -> None:
-    write_file(Root.at(tmp_path) / "h.json", holdings(), Holding)
+    write_file(Root.at(tmp_path) / "h.json", holdings())
     assert json.loads((tmp_path / "h.json").read_text()) == [{"security_id": "001234", "quantity": 5, "price": "0.100000", "day": "2026-01-02"}]
 
 
@@ -268,7 +220,7 @@ def test_json_refuses_a_number_json_cannot_carry(tmp_path: Path, suffix: str, va
         value: float
 
     with pytest.raises(InvalidData, match="a value JSON cannot carry"):
-        write_file(Root.at(tmp_path) / f"m{suffix}", pa.table({"value": [1.0, value]}), Measured)
+        write_file(Root.at(tmp_path) / f"m{suffix}", pa.table({"value": [1.0, value]}))
     assert not (tmp_path / f"m{suffix}").exists()
 
 
@@ -278,32 +230,19 @@ def test_csv_writes_nulls_empty_and_booleans_lower_case(tmp_path: Path) -> None:
         flag: bool
 
     table, _ = conform(pa.table({"name": [None, "a"], "flag": [True, False]}), Flagged, name="flagged")
-    write_file(Root.at(tmp_path) / "f.csv", table, Flagged)
+    write_file(Root.at(tmp_path) / "f.csv", table)
     assert (tmp_path / "f.csv").read_text() == "name,flag\n,true\na,false\n"
 
 
 def test_an_unknown_target_suffix_is_refused(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="written as"):
-        write_file(Root.at(tmp_path) / "h.txt", holdings(), Holding)
+        write_file(Root.at(tmp_path) / "h.txt", holdings())
 
 
 class Trade(Row):
     trade_id: str
     booked_at: Annotated[datetime, Zone("America/New_York")]
     settled_at: datetime
-
-
-def test_excel_writes_each_instant_as_its_columns_wall_time(tmp_path: Path) -> None:
-    instant = datetime(2026, 7, 1, 13, 30, tzinfo=UTC)
-    table, _ = conform(pa.table({"trade_id": ["T1"], "booked_at": [instant], "settled_at": [instant]}), Trade, name="trades")
-    write_file(Root.at(tmp_path) / "t.xlsx", table, Trade)
-    sheet = load_workbook(io.BytesIO((tmp_path / "t.xlsx").read_bytes())).active
-    assert sheet is not None
-    assert [[cell.value for cell in line] for line in sheet.iter_rows()] == [
-        ["trade_id", "booked_at", "settled_at"],
-        ["T1", datetime(2026, 7, 1, 9, 30), datetime(2026, 7, 1, 13, 30)],  # noqa: DTZ001 -- Excel keeps wall time only
-    ]
-    assert table.schema == arrow_schema(Trade)
 
 
 def test_root_edge_cases_and_cross_filesystem_move(tmp_path: Path) -> None:
@@ -329,32 +268,6 @@ def test_root_edge_cases_and_cross_filesystem_move(tmp_path: Path) -> None:
     (root / "a.txt").write_bytes(b"x")
     with pytest.raises(ValueError, match="different filesystems"):
         (root / "a.txt").move_to(sub_root)
-
-
-def test_held_lock_wait_and_ownership_protection(tmp_path: Path) -> None:
-    lock = Root.at(tmp_path / "publish.lock")
-    entered = threading.Event()
-    released = threading.Event()
-
-    def first_holder() -> None:
-        with held(lock):
-            entered.set()
-            time.sleep(0.08)
-        released.set()
-
-    thread = threading.Thread(target=first_holder)
-    thread.start()
-    assert entered.wait(2)
-    with held(lock, wait_s=2.0):
-        assert released.is_set()
-    thread.join(2)
-    assert not lock.exists()
-
-    # Ownership check: if someone replaced the lock file externally, finally does not delete the new holder's lock
-    with held(lock):
-        lock.write_bytes(b"host other, pid 99999, since 2026-01-01, token other")
-    assert lock.exists()
-    assert b"token other" in lock.read_bytes()
 
 
 def test_file_source_safe_binds_utf8_bom_and_credential_kind_scope(tmp_path: Path) -> None:
@@ -422,9 +335,234 @@ def test_parquet_table_null_lock_naive_tz_alignment_zero_rows_and_traversal(tmp_
         with pytest.raises(ValueError, match="path separators"):
             writer.table(bad, Event)
 
-    # ParquetDestination holds table lock across writing() and cleans up .locks
+    # ParquetDestination writes only the tables it was given
     dest = ParquetDestination(Root.at(tmp_path / "locked_dest"))
     with dest.writing() as w:
         w.table("events", Event, ("event_id",)).insert(reordered)
         w.commit()
     assert sorted(p.name for p in (tmp_path / "locked_dest").iterdir()) == ["events.parquet"]
+
+
+# 0.4.0: UNC paths, Azure Blob without a hierarchical namespace
+
+
+@pytest.mark.parametrize(
+    ("path", "parent", "normal"),
+    [
+        ("//server/share/dir/file.csv", "//server/share/dir", "//server/share/dir/file.csv"),
+        ("//server/share/dir", "//server/share", "//server/share/dir"),
+        ("//server/share", "//server/share", "//server/share"),
+        ("//server/share/", "//server/share", "//server/share"),
+        ("C:/data/x.csv", "C:/data", "C:/data/x.csv"),
+        ("C:/", "C:/", "C:/"),
+        ("/srv/x", "/srv", "/srv/x"),
+    ],
+)
+def test_a_unc_share_is_a_root_that_nothing_climbs_above(path: str, parent: str, normal: str) -> None:
+    assert (_parent_of(path), _normalize_path(path)) == (parent, normal)
+
+
+def test_a_root_on_a_unc_share_names_its_files_and_stops_at_the_share() -> None:
+    root = Root(pafs.LocalFileSystem(), "//server/share/dir/file.csv", "//server/share/dir/file.csv")
+    assert (root.name, root.parent.path, root.parent.parent.path, root.parent.parent.parent.path) == ("file.csv", "//server/share/dir", "//server/share", "//server/share")
+    share = root.parent.parent
+    assert (share.name, (share / "other.csv").path) == ("", "//server/share/other.csv")
+
+
+class NoRenames(pafs.FileSystemHandler):
+    """Local disk that cannot rename, as Azure Blob Storage without the hierarchical namespace: its type names it."""
+
+    def __init__(self, type_name: str) -> None:
+        self.local = pafs.LocalFileSystem()
+        self.kind: str = type_name
+        self.moves = 0
+
+    def get_type_name(self) -> str:
+        return str(self.kind)  # the handler's base is untyped
+
+    @override
+    def __eq__(self, other: object) -> bool:
+        return self is other
+
+    @override
+    def __ne__(self, other: object) -> bool:
+        return self is not other
+
+    __hash__ = object.__hash__
+
+    def normalize_path(self, path: str) -> str:
+        return path
+
+    def get_file_info(self, paths: list[str]) -> list[pafs.FileInfo]:
+        return self.local.get_file_info(paths)
+
+    def get_file_info_selector(self, selector: pafs.FileSelector) -> list[pafs.FileInfo]:
+        return self.local.get_file_info(selector)
+
+    def create_dir(self, path: str, recursive: bool) -> None:  # noqa: FBT001 -- pyarrow's signature
+        self.local.create_dir(path, recursive=recursive)
+
+    def delete_dir(self, path: str) -> None:
+        self.local.delete_dir(path)
+
+    def delete_dir_contents(self, path: str, missing_dir_ok: bool = False) -> None:  # noqa: FBT001, FBT002 -- pyarrow's signature
+        self.local.delete_dir_contents(path, missing_dir_ok=missing_dir_ok)
+
+    def delete_root_dir_contents(self) -> None:
+        msg = "not in a test"
+        raise NotImplementedError(msg)
+
+    def delete_file(self, path: str) -> None:
+        self.local.delete_file(path)
+
+    def move(self, src: str, dest: str) -> None:
+        self.moves += 1
+        msg = f"cannot rename {src} to {dest}: no hierarchical namespace"
+        raise pa.ArrowNotImplementedError(msg)
+
+    def copy_file(self, src: str, dest: str) -> None:
+        self.local.copy_file(src, dest)
+
+    def open_input_stream(self, path: str) -> pa.NativeFile:
+        return self.local.open_input_stream(path)
+
+    def open_input_file(self, path: str) -> pa.NativeFile:
+        return self.local.open_input_file(path)
+
+    def open_output_stream(self, path: str, metadata: dict[str, str] | None) -> pa.NativeFile:  # noqa: ARG002 -- pyarrow's signature
+        return self.local.open_output_stream(path)
+
+    def open_append_stream(self, path: str, metadata: dict[str, str] | None) -> pa.NativeFile:  # noqa: ARG002 -- pyarrow's signature
+        return self.local.open_append_stream(path)
+
+
+@pytest.mark.parametrize("type_name", ["abfs", "contoso"])
+def test_a_filesystem_that_cannot_rename_refuses_to_write_and_removes_temporary_file(tmp_path: Path, type_name: str) -> None:
+    root = Root(pafs.PyFileSystem(NoRenames(type_name)), tmp_path.as_posix(), "abfs://contoso@contoso.dfs.core.windows.net/runs")
+    with pytest.raises(OSError, match="hierarchical namespace"):
+        (root / "a.bin").write_bytes(b"one")
+    assert list(tmp_path.iterdir()) == []
+
+
+# 0.4.0: CSV written in Arrow, and FileQuery
+
+
+def reference_csv(table: pa.Table) -> bytes:
+    """What `write_file` wrote before it wrote in Arrow: `csv.writer` over each row's values as text."""
+
+    def text(value: object) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        return value.isoformat() if isinstance(value, date) else str(value)
+
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(table.column_names)
+    writer.writerows([text(value) for value in record.values()] for record in table.to_pylist())
+    return out.getvalue().encode()
+
+
+class Everything(Row):
+    text: str | None
+    flag: bool | None
+    count: int | None
+    ratio: float | None
+    day: date | None
+    at: datetime | None
+    amount: Annotated[Decimal, Precision(18, 2)] | None
+    tiny: Annotated[Decimal, Precision(18, 9)] | None
+    kind: Literal["buy", "sell, short"] | None
+
+
+def test_csv_is_written_in_arrow_byte_for_byte_as_csv_writer_wrote_it(tmp_path: Path) -> None:
+    rows = {
+        "text": ["plain", "a,b", 'say "hi"', "two\nlines", "cr\rhere", "", " pad ", "日本😀", None],
+        "flag": [True, False, None, True, False, True, None, False, True],
+        "count": [0, -1, 2**62, None, 7, 8, 9, 10, 11],
+        "ratio": [0.1 + 0.2, 1e-7, 1e16, 2.0, None, 123456789.125, -0.0, 1.5, 3.25],
+        "day": [date(1, 1, 1), date(2026, 12, 13), None, date(999, 5, 6), date(2026, 1, 2), date(2026, 1, 3), date(2026, 1, 4), date(2026, 1, 5), date(2026, 1, 6)],
+        "at": [datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC), datetime(2026, 1, 2, 3, 4, 5, 7, tzinfo=UTC), None, datetime(1, 1, 1, tzinfo=UTC)] + [datetime(2026, 6, 1, 12, 0, 0, 123456, tzinfo=UTC)] * 5,
+        "amount": [Decimal("1.50"), Decimal("-0.01"), Decimal(0), None] + [Decimal("12345678.90")] * 5,
+        "tiny": [Decimal("0.000000001"), Decimal(0), None] + [Decimal("1.5")] * 6,
+        "kind": ["buy", "sell, short", None] + ["buy"] * 6,
+    }
+    table, _ = conform(pa.table(rows), Everything, name="everything")
+    write_file(Root.at(tmp_path) / "all.csv", table)
+    assert (tmp_path / "all.csv").read_bytes() == reference_csv(table)
+
+    lone = pa.table({"text": ["", None, "x", "a,b"]})
+    write_file(Root.at(tmp_path) / "lone.csv", lone)
+    assert (tmp_path / "lone.csv").read_bytes() == reference_csv(lone) == b'text\n""\n""\nx\n"a,b"\n'
+
+    write_file(Root.at(tmp_path) / "none.csv", table.slice(0, 0))
+    assert (tmp_path / "none.csv").read_bytes() == reference_csv(table.slice(0, 0))
+
+
+def workbook(path: Path) -> None:
+    book = Workbook()
+    notes = book.active
+    assert notes is not None
+    notes.title = "Notes"
+    notes.append(["exported by the desk"])
+    sheet = book.create_sheet("Holdings")
+    sheet.append(["report of 2026-12-01"])
+    sheet.append([])
+    sheet.append(["security_id", "quantity", "price", "active", "traded", "booked", "note"])
+    sheet.append(["001234", 5, 1.25, True, datetime(2026, 12, 1, 9, 30), datetime(2026, 12, 1), None])  # noqa: DTZ001 -- Excel keeps no zone
+    sheet.append(["A9", 7, 0.1, False, datetime(2026, 12, 1, 16, 0), datetime(2026, 11, 30), ""])  # noqa: DTZ001 -- Excel keeps no zone
+    sheet.append([None] * 7)  # a formatted, empty row
+    book.save(path)
+
+
+class Sheeted(Row):
+    security_id: str
+    quantity: int
+    price: Annotated[Decimal, Precision(18, 4)]
+    active: bool
+    traded: Annotated[datetime, Zone("America/New_York")]
+    booked: date
+    note: str | None
+
+
+def test_a_workbook_reads_as_a_csv_does_every_cell_as_text(tmp_path: Path) -> None:
+    workbook(tmp_path / "h.xlsx")
+    source = FileSource(str(tmp_path))
+
+    table = source.fetch(FileQuery("h.xlsx", sheet="Holdings", skip_rows=2), {})
+    assert table.to_pylist() == [
+        {"security_id": "001234", "quantity": "5", "price": "1.25", "active": "true", "traded": "2026-12-01T09:30:00", "booked": "2026-12-01", "note": None},
+        {"security_id": "A9", "quantity": "7", "price": "0.1", "active": "false", "traded": "2026-12-01T16:00:00", "booked": "2026-11-30", "note": None},
+    ]
+    assert source.fetch(FileQuery("h.xlsx", sheet=1, skip_rows=2), {}).equals(table)
+    typed, _ = conform(table, Sheeted, name="h", naive="in_zone")
+    assert typed.column("price").to_pylist() == [Decimal("1.2500"), Decimal("0.1000")]  # exact, as the cell was written
+    assert typed.column("traded").to_pylist()[0] == datetime(2026, 12, 1, 14, 30, tzinfo=UTC)
+
+    first = source.fetch("h.xlsx", {})  # a plain path: the first sheet
+    assert (first.column_names, first.num_rows) == (["exported by the desk"], 0)
+    with pytest.raises(InvalidData, match=r"has no sheet 'Prices': its sheets are \['Notes', 'Holdings'\]"):
+        source.fetch(FileQuery("h.xlsx", sheet="Prices"), {})
+    with pytest.raises(InvalidData, match="has 2 sheet"):
+        source.fetch(FileQuery("h.xlsx", sheet=2), {})
+    with pytest.raises(InvalidData, match="columns without a header"):
+        source.fetch(FileQuery("h.xlsx", sheet="Holdings", skip_rows=0), {})
+    (tmp_path / "broken.xlsx").write_bytes(b"not a zip")
+    with pytest.raises(InvalidData, match="could not read the workbook"):
+        source.fetch("broken.xlsx", {})
+
+
+def test_a_file_query_names_a_format_a_separator_an_encoding_and_rows_to_skip(tmp_path: Path) -> None:
+    (tmp_path / "h.dat").write_bytes("generated 2026-12-01\nsecurity_id|name\n001|Société\n002|\n".encode("cp1252"))
+    (tmp_path / "h.feed").write_text('[{"security_id": "001", "quantity": 1.50}]', encoding="utf-8")
+    source = FileSource(str(tmp_path))
+
+    table = source.fetch(FileQuery("h.dat", format="csv", sep="|", encoding="cp1252", skip_rows=1), {})
+    assert table.to_pylist() == [{"security_id": "001", "name": "Société"}, {"security_id": "002", "name": None}]
+    assert source.fetch(FileQuery("h.feed", format="json"), {}).to_pylist() == [{"security_id": "001", "quantity": Decimal("1.50")}]
+    assert read_file(Root.at(tmp_path / "h.dat"), FileQuery("ignored", format="csv", sep="|", encoding="cp1252", skip_rows=1)).equals(table)
+    with pytest.raises(ValueError, match="a FileQuery names the format of any other file"):
+        source.fetch("h.dat", {})
+    with pytest.raises(InvalidData, match="could not read CSV"):
+        source.fetch(FileQuery("h.dat", format="csv", encoding="utf-8"), {})

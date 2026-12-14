@@ -3,9 +3,7 @@
 import contextvars
 import itertools
 import json
-import logging
 import pickle
-import socket
 import threading
 import time
 from collections.abc import Callable, Generator, Mapping
@@ -22,13 +20,12 @@ import pyarrow.fs as pafs
 import pytest
 from pydantic import AfterValidator, Field
 
-from fi_core.data import AS_OF, Cursor, Dataset, Http, Provider, Row, ShadowReport, ShadowRoute, TooManyRowsError, Transient, arrow_schema, compute, scope
-from fi_core.data.dataset import FetchContext, Part
+from fi_core.data import AS_OF, Dataset, FileQuery, Provider, Row, TooManyRowsError, Transient, arrow_schema, compute, scope
+from fi_core.data.dataset import Part, describe
 from fi_core.data.graph import checked, distinct, field_type, fits
 from fi_core.data.layers import FolderLayer, Patched, Patches, SnapshotLayer, first_date
-from fi_core.data.loader import DatasetRead, Loaded, Loader, Policy, Reads, TaskGroup, load_all
+from fi_core.data.loader import DatasetRead, Loaded, Loader, Policy, Reads, TaskGroup, _query_hash, load_all
 from fi_core.data.source import Bind, Columns, Source
-from fi_core.environments import Environment, open_loader
 from fi_core.errors import InvalidData, NotReady, SchemaError, Unavailable
 from fi_core.files import FileSource
 from fi_core.storage import Root
@@ -65,7 +62,7 @@ class Stamp(Row):
     count: int
 
 
-type Query = str | Http
+type Query = str | FileQuery
 type Answer = Callable[[Query, Mapping[str, Bind]], pa.Table | Columns]
 
 
@@ -109,39 +106,6 @@ class Flaky(FakeSource):
         if self.failures:
             raise self.failures.pop(0)
         return self.answer(query, binds)
-
-
-@dataclass(frozen=True)
-class FakeResponse:
-    status_code: int
-    body: object
-
-    def json(self) -> object:
-        return self.body
-
-
-@dataclass
-class FakeHttp:
-    """An HTTP source, opened: what a fetch function reads through."""
-
-    pages: Mapping[str, object]
-    asked: list[tuple[str, str, object]] = field(default_factory=list)
-
-    def get(self, url: str, *, params: Mapping[str, str] | None = None) -> FakeResponse:
-        self.asked.append(("GET", url, dict(params or {})))
-        return FakeResponse(200, self.pages[url])
-
-    def post(self, url: str, *, json: object = None, params: Mapping[str, str] | None = None) -> FakeResponse:  # noqa: ARG002 -- the protocol's signature
-        self.asked.append(("POST", url, json))
-        return FakeResponse(200, self.pages[url])
-
-    def fetch(self, query: Query, binds: Mapping[str, Bind], /) -> pa.Table | Columns:
-        msg = f"only fetch functions read here, not {query!r} with {binds}"
-        raise AssertionError(msg)
-
-    @contextmanager
-    def read_only(self) -> Generator[FakeHttp]:
-        yield self
 
 
 @dataclass
@@ -514,48 +478,6 @@ def test_a_dataset_pinned_to_a_provider_and_unknown_providers() -> None:
         Loader({"a": vendor_a}).load(dataset.using("b"))
 
 
-# Shadow
-
-
-def test_a_shadow_is_compared_and_never_returned() -> None:
-    dataset, vendor_a, vendor_b = two_vendors()
-    reports: list[ShadowReport] = []
-    loader = Loader({"a": vendor_a, "b": vendor_b}, providers={"prices": ShadowRoute("a", "b")}, on_shadow=reports.append)
-
-    assert loader.load(dataset, as_of_date=AS_OF_DATE)["price"].tolist() == [10.0, 20.0]
-    [report] = reports
-    assert (report.matched_rows, report.value_diffs, report.ok, report.as_of_date) == (1, 1, False, AS_OF_DATE)
-    assert report.diffs[["key", "column", "before", "after"]].to_dict("records")[0]["column"] == "price"
-
-    reports.clear()
-    within = Loader({"a": vendor_a, "b": vendor_b}, providers={"prices": ShadowRoute("a", "b", atol={"price": 1.0})}, on_shadow=reports.append)
-    loaded = run(within, dataset)
-    assert reports[0].ok
-    assert loaded.shadow["prices"].ok
-    assert (loaded.reads["prices"].shadow_diffs, loaded.reads["prices"].shadow_error) == (0, None)
-
-
-def test_a_failing_shadow_is_reported_not_raised() -> None:
-    dataset, vendor_a, _ = two_vendors()
-    broken = Flaky(answers, failures=[RuntimeError("vendor b is down")])
-    loader = Loader({"a": vendor_a, "b": broken}, providers={"prices": ShadowRoute("a", "b")})
-
-    loaded = run(loader, dataset)
-    assert loaded.frames["prices"]["price"].tolist() == [10.0, 20.0]
-    assert loaded.shadow["prices"].error == "RuntimeError: vendor b is down"
-    assert (loaded.shadow["prices"].primary_rows, loaded.reads["prices"].shadow_diffs) == (2, None)
-    assert loaded.reads["prices"].shadow_error == "RuntimeError: vendor b is down"
-    assert DatasetRead.model_validate_json(loaded.reads["prices"].model_dump_json()) == loaded.reads["prices"]
-    with pytest.raises(LookupError, match="no provider 'c'"):
-        Loader({"a": vendor_a}, providers={"prices": ShadowRoute("a", "c")}).load(dataset)
-
-
-def test_compare_loads_both_providers() -> None:
-    dataset, vendor_a, vendor_b = two_vendors()
-    report = Loader({"a": vendor_a, "b": vendor_b}).compare(dataset, ShadowRoute("a", "b"), as_of_date=AS_OF_DATE)
-    assert (report.primary, report.shadow, report.value_diffs) == ("a", "b", 1)
-
-
 # Cache
 
 
@@ -719,34 +641,7 @@ def test_a_call_inherits_what_is_left_of_the_deadline_after_waiting_for_its_slot
     assert len(bounded.calls) == 3
 
 
-def test_a_call_to_a_stalled_server_ends_at_the_deadline_with_no_retry_logged(caplog: pytest.LogCaptureFixture) -> None:
-    with socket.create_server(("127.0.0.1", 0)) as stalled:  # the kernel accepts connections; nothing ever replies
-        url = f"http://127.0.0.1:{stalled.getsockname()[1]}"
-        env = Environment("dev", "environments.toml", sources={"api": {"kind": "http", "url": url, "timeout_s": 10, "retries": 2}})
-        with open_loader(env, deadline_s=1.0) as opened, caplog.at_level(logging.WARNING, logger="fi_core.data.loader"):
-            start = time.monotonic()
-            loader = replace(opened, end=start + 1.0)
-            with pytest.raises(Unavailable, match="deadline of 1 seconds"):
-                loader.load(Dataset("items", Item, source="api", query="/v1/items"))
-            elapsed = time.monotonic() - start
-    assert 0.9 < elapsed < 3.0
-    assert not [record for record in caplog.records if "retrying" in record.getMessage()]
-
-
-# Fetch functions, sparse sources, raw results and limits
-
-
-def test_a_fetch_function_reads_through_an_http_client() -> None:
-    def quotes(ctx: FetchContext) -> list[dict[str, object]]:
-        return cast("list[dict[str, object]]", ctx.http.get(f"/quotes/{ctx.binds['as_of_date']}", params={"ids": ",".join(cast("tuple[str, ...]", ctx.binds["item_ids"]))}).json())
-
-    http = FakeHttp({"/quotes/2026-12-01": [{"item_id": "A", "price": 1.5}]})
-    rows = Loader({"api": http}).load(Dataset("quotes", Price, source="api", query=quotes, needs={"item_ids": list[str]}), as_of_date=AS_OF_DATE, item_ids=["A"])
-    assert rows.to_dict("records") == [{"item_id": "A", "price": 1.5}]
-    assert http.asked == [("GET", "/quotes/2026-12-01", {"ids": "A"})]
-
-    with pytest.raises(TypeError, match="source db is a FakeSource"):
-        Loader({"db": database()}).load(Dataset("quotes", Price, source="db", query=lambda _ctx: pd.DataFrame()))
+# Sparse sources, raw results and limits
 
 
 def test_a_sparse_source_leaves_absent_nullable_columns_null() -> None:
@@ -857,7 +752,7 @@ def test_graph_hardening_field_type_nan_fits_and_or() -> None:
         _ = (HOLDINGS_SET["item_id"] | PRICES_SET["item_id"]) | 123  # ty: ignore[unsupported-operator] -- testing NotImplemented
 
 
-def test_provider_dataset_and_http_reject_bool_nan_inf_and_invalid_options() -> None:
+def test_provider_and_dataset_reject_bool_nan_inf_and_invalid_options() -> None:
     for bad in (
         lambda: Provider("db", "q", batch_size=True),
         lambda: Provider("db", "q", timeout=float("nan")),
@@ -867,18 +762,9 @@ def test_provider_dataset_and_http_reject_bool_nan_inf_and_invalid_options() -> 
         lambda: Dataset("d", Price, source="db", query="q", timeout=float("inf")),
         lambda: Dataset("d", Price, source="db", query="q", max_invalid=True),
         lambda: Dataset("d", Price, source="db", query="q", max_invalid=float("nan")),
-        lambda: Http("/v1/x", max_pages=0),
-        lambda: Http("/v1/x", max_pages=True),
-        lambda: Http("/v1/x", method="DELETE"),  # ty: ignore[invalid-argument-type] -- intentionally invalid
-        lambda: Http("/v1/x", on_404="ignore"),  # ty: ignore[invalid-argument-type] -- intentionally invalid
     ):
         with pytest.raises(ValueError):  # noqa: PT011 -- each declaration raises its own ValueError
             bad()
-
-    raw_params = {"a": "1"}
-    req = Http("/v1/x", params=raw_params)
-    raw_params["a"] = "2"
-    assert req.params == {"a": "1"}
 
 
 def test_prepare_duplicate_rename_raises_schema_error_and_finish_checks_empty_and_preserves_invalid_data() -> None:
@@ -1015,20 +901,6 @@ def test_patches_delete_parquet_keyless_null_key_after_validator_and_post_patch_
         load_all(Loader({"db": returning({"code": ["a"], "label": ["x"], "price": [60.0]})}), {"items": checked_ds}, SCOPE, patches=Patches([Root.at(low_dir)]))
 
 
-def test_shadow_failure_does_not_poison_sibling_primary_loads() -> None:
-    # Multi-batch shadow fails on batch 2; sibling primary dataset must still finish cleanly
-    ds_shadow = Dataset("priced", Price, key=("item_id",), providers={"a": Provider("a", "prices"), "b": Provider("b", "prices")}, needs={"item_ids": list[str]}, batch_size=1)
-    ds_sibling = Dataset("sibling", Price, key=("item_id",), source="a", query="prices")
-    slow_ok = FakeSource(lambda q, b: (time.sleep(0.05), answers(q, b))[1])
-    broken_shadow = Flaky(answers, failures=[RuntimeError("shadow boom"), RuntimeError("shadow boom")])
-
-    loader = Loader({"a": slow_ok, "b": broken_shadow}, providers={"priced": ShadowRoute("a", "b")})
-    loaded = load_all(loader, {"priced": ds_shadow.given(item_ids=compute(lambda: ["A", "B"])), "sibling": ds_sibling}, SCOPE)
-    assert sorted(loaded.frames["priced"]["item_id"].tolist()) == ["A", "B"]
-    assert len(loaded.frames["sibling"]) == 4
-    assert loaded.shadow["priced"].error is not None
-
-
 def test_pinned_and_single_source_datasets_bypass_environment_provider_overrides(tmp_path: Path) -> None:
     dataset, vendor_a, vendor_b = two_vendors()
     loader = Loader({"a": vendor_a, "b": vendor_b, "file": FileSource()}, providers={"prices": "a"})
@@ -1074,16 +946,11 @@ def test_task_group_preserves_body_exception_propagates_contextvars_and_exits_on
     assert elapsed < 1.0
 
 
-def test_loader_load_and_compare_activate_deadline_s_automatically() -> None:
+def test_loader_load_activates_deadline_s_automatically() -> None:
     flaky = Flaky(answers, failures=[Transient("reset")])
     loader = Loader({"db": flaky}, policies={"db": Policy(retries=1)}, wait=lambda _a: 60.0, deadline_s=1.0)
     with pytest.raises(Unavailable, match="deadline of 1 seconds"):
         loader.load(PRICES_SET)
-
-    dataset, _, _ = two_vendors()
-    compare_loader = Loader({"a": Flaky(answers, failures=[Transient("reset")]), "b": database()}, policies={"a": Policy(retries=1)}, wait=lambda _a: 60.0, deadline_s=1.0)
-    with pytest.raises(Unavailable, match="deadline of 1 seconds"):
-        compare_loader.compare(dataset, ShadowRoute("a", "b"))
 
 
 def test_query_hash_handles_binary_parquet_and_tracks_provider_metadata(tmp_path: Path) -> None:
@@ -1095,14 +962,14 @@ def test_query_hash_handles_binary_parquet_and_tracks_provider_metadata(tmp_path
     assert loader.load(ds)["item_id"].tolist() == ["A"]
     assert len(cache.frames) == 1
 
-    # Different Http pagination/on_404, source, rename, or transform produce distinct cache keys
-    h1 = Dataset("api", Price, source="api", query=Http("/p", paginate=Cursor("c", "next")), cacheable=True)
-    h2 = Dataset("api", Price, source="api", query=Http("/p", on_404="empty"), cacheable=True)
-    http_cache = DictCache()
-    http_loader = Loader({"api": returning({"item_id": ["A"], "price": [1.0]})}, cache=http_cache)
-    http_loader.load(h1)
-    http_loader.load(h2)
-    assert len(http_cache.frames) == 2
+    # Different file queries, rename, or transform produce distinct cache keys
+    h1 = Dataset("api", Price, source="api", query=FileQuery("p.csv", sep=";"), cacheable=True)
+    h2 = Dataset("api", Price, source="api", query=FileQuery("p.csv", skip_rows=1), cacheable=True)
+    query_cache = DictCache()
+    query_loader = Loader({"api": returning({"item_id": ["A"], "price": [1.0]})}, cache=query_cache)
+    query_loader.load(h1)
+    query_loader.load(h2)
+    assert len(query_cache.frames) == 2
 
 
 def test_as_arrow_names_offending_column_and_skips_ignored_extra_columns() -> None:
@@ -1215,3 +1082,100 @@ def test_slot_wait_expires_before_io() -> None:
     with pytest.raises(Unavailable, match="deadline"):
         limited.load(PRICES_SET)
     assert not db.calls
+
+
+# 0.4.0: checks that return their reasons, a snapshot dated by its interval, FileQuery
+
+
+def test_a_check_may_return_the_reasons_rows_disagree() -> None:
+    loader = Loader({"db": database()})
+
+    assert len(loader.load(replace(PRICES_SET, check=lambda _frame: []))) == 4
+
+    def disagrees(frame: pd.DataFrame) -> list[str]:
+        return [f"{len(frame)} prices", "a second reason"]
+
+    with pytest.raises(InvalidData, match=r"prices: its check failed: 4 prices; a second reason") as caught:
+        loader.load(replace(PRICES_SET, check=disagrees))
+    assert caught.value.reasons == ("4 prices", "a second reason")
+
+    with pytest.raises(InvalidData, match=r"its check failed: late on 2026-12-01") as dated:
+        loader.load(replace(PRICES_SET, check=lambda _frame, day: (f"late on {day}",)), as_of_date=AS_OF_DATE)
+    assert dated.value.reasons == ("late on 2026-12-01",)
+
+
+@pytest.mark.parametrize("returned", [True, 0, "one reason, not a list", ["fine", 3], {"a": "b"}])
+def test_a_check_that_returns_anything_but_none_or_reasons_is_a_bug(returned: object) -> None:
+    with pytest.raises(TypeError, match="a check returns None, or the reasons rows disagree as a list of str"):
+        Loader({"db": database()}).load(replace(PRICES_SET, check=lambda _frame: returned))
+
+
+@pytest.mark.parametrize(
+    ("interval", "expected"),
+    [
+        ("2026-11-05..2026-11-06", date(2026, 11, 5)),
+        ("2026-11-05T00:00:00Z..2026-11-06T00:00:00Z", date(2026, 11, 5)),
+        ("2026-11-05T00:00:00+00:00..2026-11-06T00:00:00+00:00", date(2026, 11, 5)),
+        ("2026-11-05T05:00:00+05:00..2026-11-06T05:00:00+05:00", date(2026, 11, 5)),  # UTC midnight, written in +05:00
+        ("2026-11-05..2026-11-08", None),  # several days
+        ("2026-11-05T06:00:00Z..2026-11-06T06:00:00Z", None),  # a day, not a UTC day
+        ("2026-11-05T00:00:00..2026-11-06T00:00:00", None),  # naive: in no zone
+        ("2026-11-05..2026-11-05", None),  # empty
+        (None, None),
+    ],
+)
+def test_a_snapshot_of_a_run_by_interval_is_dated_only_by_one_whole_utc_day(tmp_path: Path, interval: str | None, expected: date | None) -> None:
+    write_json(tmp_path / "run.json", {"interval": interval})
+    assert SnapshotLayer(Root.at(tmp_path)).as_of_date() == expected
+
+
+def test_a_snapshot_prefers_its_as_of_date_and_refuses_a_malformed_interval(tmp_path: Path) -> None:
+    layer = SnapshotLayer(Root.at(tmp_path))
+    write_json(tmp_path / "run.json", {"as_of_date": "2026-11-27", "interval": "2026-11-01..2026-11-30"})
+    assert layer.as_of_date() == date(2026, 11, 27)
+    for broken in ("2026-11-05", "2026-11-05..then", 20261105):
+        write_json(tmp_path / "run.json", {"interval": broken})
+        with pytest.raises(ValueError, match="interval"):
+            layer.as_of_date()
+
+
+def test_a_file_query_reads_a_csv_as_it_says_through_the_loader(tmp_path: Path) -> None:
+    (tmp_path / "2026-12-01").mkdir()
+    (tmp_path / "2026-12-01" / "prices.txt").write_bytes("exported by the desk\nitem_id;price\nÉ;1,5\nB;2\n".replace(",", ".").encode("latin-1"))
+    query = FileQuery("{as_of_date}/prices.txt", format="csv", sep=";", encoding="latin-1", skip_rows=1)
+    prices = Dataset("prices", Price, source="file", query=query)
+
+    loaded = run(Loader({"file": FileSource(str(tmp_path))}), prices)
+    assert loaded.frames["prices"].to_dict("records") == [{"item_id": "É", "price": 1.5}, {"item_id": "B", "price": 2.0}]
+    assert loaded.reads["prices"].source == "file:{as_of_date}/prices.txt"
+
+    with pytest.raises(NotReady, match="has not landed"):
+        load_all(Loader({"file": FileSource(str(tmp_path))}), {"prices": prices}, {"as_of_date": date(2026, 12, 2)})
+    assert Dataset("prices", Price, source="db", query="prices").file(query).query is query
+
+
+def test_a_file_query_is_a_query_of_its_own_kind() -> None:
+    query = FileQuery("feeds/{as_of_date}/prices.xlsx", sheet="Prices")
+    prices = Dataset("prices", Price, source="file", query=query, cacheable=True)
+    assert describe(prices)["providers"] == {"default": {"source": "file", "query": "prices.xlsx"}}
+    other = Dataset("prices", Price, source="file", query=replace(query, sheet=1), cacheable=True)
+    assert _query_hash(prices.provider()) != _query_hash(other.provider())
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: FileQuery(""),
+        lambda: FileQuery("a.csv", format="xls"),  # ty: ignore[invalid-argument-type] -- intentionally invalid
+        lambda: FileQuery("a.csv", sep=";;"),
+        lambda: FileQuery("a.csv", sep='"'),
+        lambda: FileQuery("a.csv", encoding="no-such-codec"),
+        lambda: FileQuery("a.csv", skip_rows=-1),
+        lambda: FileQuery("a.csv", skip_rows=True),
+        lambda: FileQuery("a.xlsx", sheet=-1),
+        lambda: FileQuery("a.xlsx", sheet=""),
+    ],
+)
+def test_a_file_query_refuses_what_it_cannot_read(make: Callable[[], FileQuery]) -> None:
+    with pytest.raises(ValueError, match=r"FileQuery\("):
+        make()

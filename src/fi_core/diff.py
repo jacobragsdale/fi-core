@@ -1,5 +1,5 @@
-"""How two frames of one table differ: rows added, removed and changed, by key. Shadow reconciliation, replay, diff and
-regress all compare with it. Pure.
+"""How two frames of one table differ: rows added, removed and changed, by key. Replay, diff and regress all compare
+with it. Pure.
 
 Both frames must be typed by the same row (or come from tables cast to one schema), so a column has one dtype on both
 sides. With a key, rows are matched by it, vectorized with one merge, and a matched row that differs in any column is

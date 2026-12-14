@@ -1,6 +1,6 @@
 """An MSSQL login as a connection string, secure by default. Pure: standard library and pydantic only.
 
-A source's table names its login with structured fields, or with a whole `connection_string`, never both. Key Vault
+A source's table names its login with structured fields, or with a whole `connection_string`, never both. A secret store
 then holds only credentials (`${WAREHOUSE_PWD}`), never a whole connection string. The structured form defaults to
 `Encrypt=yes` and `TrustServerCertificate=no`; every value is quoted with ODBC brace escaping; and `options` can never
 override the target, a credential or TLS. The string carries no `Driver` key: give one in `options` where needed."""

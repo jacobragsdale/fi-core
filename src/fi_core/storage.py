@@ -1,8 +1,8 @@
 """Files under a root that is a local path or a URL, read and written through `pyarrow.fs`, so a root moves from local
 disk to NFS, Azure Files or Azure Data Lake by changing its setting alone. `Root` moves bytes and Arrow tables; a frame
 is `fi_core.data.frame(table)`. A write goes to a temporary name and is renamed into place, so a reader never sees half
-a file; the root's filesystem must support renames, as local disk, SMB and NFS mounts, and Data Lake with a
-hierarchical namespace do.
+a file; the root's filesystem must support renames, as local disk, SMB and NFS mounts (a UNC path, `//server/share/...`,
+included), and Data Lake with a hierarchical namespace do.
 
 Azure Data Lake Storage Gen2 is named by its account's full host, `abfs://container@account.dfs.core.windows.net/runs`
 (or `abfss://`): pyarrow reads `abfs://container@account/runs` as the account `container` and the path `account/runs`,
@@ -13,17 +13,11 @@ VDI, asks the VM's managed identity first. The query never appears in a location
 hold a secret. A container's root is never created: a role scoped to the container cannot, so it must exist."""
 
 import logging
-import math
-import os
-import random
 import re
-import socket
-import time
 import uuid
 from collections.abc import Generator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 
 import pyarrow as pa
@@ -36,10 +30,12 @@ COMPRESSION = "zstd"
 """How every Parquet file is compressed. A reader needs no setting: each file records its codec."""
 COMPRESSION_LEVEL = 1
 
-__all__ = ["COMPRESSION", "COMPRESSION_LEVEL", "Root", "held"]
+__all__ = ["COMPRESSION", "COMPRESSION_LEVEL", "Root"]
 
 _WINDOWS_ROOT = re.compile(r"^[A-Za-z]:/+$")
 _WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:$")
+_UNC_SHARE = re.compile(r"^//[^/]+/[^/]+/*$")
+"""A UNC share, `//server/share`: the root of its path, as a drive is, so nothing climbs to `//server`."""
 
 
 def _normalize_path(path: str) -> str:
@@ -47,14 +43,28 @@ def _normalize_path(path: str) -> str:
         return "/"
     if _WINDOWS_ROOT.fullmatch(path):
         return f"{path[0]}:/"
+    if _UNC_SHARE.fullmatch(path):
+        return _unc_share(path)
     return path.rstrip("/")
 
 
-def _parent_of(raw: str) -> str:
+def _root_of(raw: str) -> str | None:
+    """`raw` as a root, which is its own parent: `/`, a drive, or a UNC share; None when it is not one."""
     if raw == "/":
         return "/"
     if _WINDOWS_ROOT.fullmatch(raw) or _WINDOWS_DRIVE.fullmatch(raw):
         return f"{raw[0]}:/"
+    return _unc_share(raw) if _UNC_SHARE.fullmatch(raw) else None
+
+
+def _unc_share(path: str) -> str:
+    """`//server/share`, of a path that starts with it."""
+    return "/".join(path.split("/")[:4])
+
+
+def _parent_of(raw: str) -> str:
+    if (root := _root_of(raw)) is not None:
+        return root
     head, sep, _ = raw.rstrip("/").rpartition("/")
     if not sep:
         return "."
@@ -93,7 +103,7 @@ class Root:
 
     @property
     def name(self) -> str:
-        if self.path == "/" or _WINDOWS_ROOT.fullmatch(self.path):
+        if self.path == "/" or _WINDOWS_ROOT.fullmatch(self.path) or _UNC_SHARE.fullmatch(self.path):
             return ""
         return self.path.rsplit("/", 1)[-1]
 
@@ -155,97 +165,6 @@ class Root:
             msg = f"cannot move {self.location} ({self.fs.type_name}) to {other.location} ({other.fs.type_name}): different filesystems"
             raise ValueError(msg)
         self.fs.move(self.path, other.path)
-
-
-@contextmanager
-def held(lock: Root, *, wait_s: float = 0.0) -> Generator[None]:
-    """Hold the file `lock` for the block, so one process at a time does what it guards, as publishing a run; it is
-    deleted when the block ends, however it ends. The file names its holder: host, pid, start time and unique token.
-    While another holds it, wait up to `wait_s` seconds (default `0.0`, fail immediately) before raising
-    `FileExistsError` naming that holder and the file.
-
-    On a local or mounted path the file is created exclusively (`O_EXCL`, which SMB and NFSv3+ honour), so two
-    processes can never both hold it. A URL root has no exclusive create through `pyarrow.fs`: there the lock checks
-    that the file is absent and then writes it, which narrows a race between two processes and does not close it.
-
-    A lock left by a process that died without unwinding (SIGKILL, out of memory) is not broken here, since no host can
-    tell whether a process on another is alive: a person checks and deletes the file."""
-    if isinstance(wait_s, bool) or not math.isfinite(wait_s) or wait_s < 0:
-        msg = f"wait_s must be finite and >= 0, got {wait_s!r}"
-        raise ValueError(msg)
-    lock.parent.make_dir()
-    token = uuid.uuid4().hex
-    holder = f"host {socket.gethostname()}, pid {os.getpid()}, since {datetime.now(UTC).isoformat(timespec='seconds')}, token {token}"
-    deadline = time.monotonic() + wait_s if wait_s > 0 else None
-    while True:
-        try:
-            _create(lock, holder)
-            break
-        except FileExistsError:
-            if deadline is None or (remaining := deadline - time.monotonic()) <= 0:
-                msg = f"{lock.location} is held by {_holder(lock)}: check that process, and delete the file if it is gone"
-                raise FileExistsError(msg) from None
-            time.sleep(min(remaining, random.uniform(0.01, 0.05)))  # noqa: S311 -- jitter for lock retry, not cryptographic
-    try:
-        yield
-    finally:
-        _release(lock, holder)
-
-
-def _release(lock: Root, holder: str) -> None:
-    try:
-        current = lock.read_bytes().decode(errors="replace").strip()
-    except FileNotFoundError:
-        return
-    except OSError:
-        log.warning("could not verify ownership of lock %s before releasing", lock.location, exc_info=True)
-        return
-    if current != holder:
-        log.warning("not releasing lock %s: ownership changed to %s", lock.location, current)
-        return
-    try:
-        lock.delete_file()
-    except FileNotFoundError:
-        return
-    except OSError:
-        log.warning("could not release lock %s", lock.location, exc_info=True)
-
-
-def _create(lock: Root, holder: str) -> None:
-    """Create `lock` holding `holder`, or raise `FileExistsError`: exclusively on a local or mounted path."""
-    if isinstance(lock.fs, pafs.LocalFileSystem):
-        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
-        fd = os.open(lock.path, flags, 0o644)
-        try:
-            data = holder.encode()
-            view = memoryview(data)
-            written = 0
-            while written < len(data):
-                written += os.write(fd, view[written:])
-        except BaseException:
-            with suppress(OSError):
-                os.close(fd)
-            with suppress(OSError):
-                Path(lock.path).unlink()
-            raise
-        os.close(fd)
-        return
-    if lock.exists():
-        raise FileExistsError(lock.location)
-    lock.write_bytes(holder.encode())
-
-
-def _holder(lock: Root) -> str:
-    """Who holds `lock`, as its file says, as far as it can be read. A second process can arrive between `O_EXCL`
-    creation and the holder write, so an empty file gets a brief retry."""
-    for _ in range(5):
-        try:
-            if text := lock.read_bytes().decode(errors="replace").strip():
-                return text
-        except OSError:
-            return "an unknown process"
-        time.sleep(0.01)
-    return "an unknown process"
 
 
 @contextmanager

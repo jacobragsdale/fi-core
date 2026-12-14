@@ -1,15 +1,9 @@
-"""An MSSQL login builds a secure connection string; variables classify fail-closed; the termination log keeps its rule."""
-
-import logging
-from pathlib import Path
+"""An MSSQL login builds a secure connection string; variables classify fail-closed."""
 
 import pytest
-from pydantic import ValidationError
 
 from fi_core._vars import find_vars, is_secret, substitute
 from fi_core.drivers._login import Login, connection_string, quote, target
-from fi_core.errors import ExitCode
-from fi_core.status import MAX_BYTES, STATUS_PATH_ENV, Status, Tracker, read_status, write_status
 
 WAREHOUSE = {"server": "sql.contoso.com", "database": "warehouse"}
 
@@ -101,48 +95,6 @@ def test_substitute_names_every_missing_variable_once_and_skips_keys() -> None:
         substitute("${A}${B}${A}", where="w", environ={})
 
 
-def test_each_phase_is_written_whole_and_reads_back(tmp_path: Path) -> None:
-    log = tmp_path / "termination-log"
-    tracker = Tracker("contoso-framework", "prices", partition="2026-12-05", path=log)
-    started = tracker.start()
-    assert read_status(log.read_text()) == started
-    assert tracker.loaded("r1").run_id == "r1"
-    assert tracker.publishing().side_effects == "unknown"
-    done = tracker.done(ExitCode.OK, side_effects="committed", summary="1,204 rows")
-    assert read_status(log.read_text()) == done
-    assert (done.phase, done.outcome, done.exit_code, done.side_effects, done.run_id) == ("done", "ok", 0, "committed", "r1")
-
-
-def test_a_failure_while_publishing_stays_unknown_and_keeps_how_to_recover(tmp_path: Path) -> None:
-    tracker = Tracker("contoso-framework", "prices", path=tmp_path / "log", recover_cmd="resume prices")
-    tracker.publishing()
-    failed = tracker.done(ExitCode.PARTIAL_PUBLISH, summary="lost connection")
-    assert (failed.outcome, failed.exit_code, failed.side_effects, failed.recover_cmd) == ("partial_publish", 6, "unknown", "resume prices")
-
-
-def test_a_failure_before_publishing_has_no_side_effects(tmp_path: Path) -> None:
-    tracker = Tracker("contoso-framework", "prices", path=tmp_path / "log")
-    tracker.loaded("r1")
-    assert tracker.done(ExitCode.NOT_READY).side_effects == "none"
-
-
-def test_a_long_summary_is_cut_to_fit(tmp_path: Path) -> None:
-    status = Status(framework="contoso-framework", job="prices", phase="done", side_effects="none", outcome="ok", exit_code=0, summary="é" * 5000)
-    assert write_status(status, path=tmp_path / "log")
-    text = (tmp_path / "log").read_text(encoding="utf-8").strip()
-    assert len(text.encode()) <= MAX_BYTES
-    assert read_status(text).summary.endswith("...")
-
-
-def test_the_path_comes_from_the_variable_and_blank_means_nowhere(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    status = Status(framework="contoso-framework", job="prices", phase="started", side_effects="none")
-    monkeypatch.setenv(STATUS_PATH_ENV, str(tmp_path / "status.json"))
-    assert write_status(status)
-    assert read_status((tmp_path / "status.json").read_text()) == status
-    monkeypatch.setenv(STATUS_PATH_ENV, " ")
-    assert not write_status(status)
-
-
 @pytest.mark.parametrize(
     "option",
     [
@@ -176,37 +128,3 @@ def test_sensitive_indicators_and_adls_url_query_vars_are_secret() -> None:
     plain, secrets = find_vars({"root": "abfss://c@${LAKE_HOST}.dfs.core.windows.net/runs?sig=${QUERY_HOST}&sv=2025"})
     assert plain == {"LAKE_HOST"}
     assert secrets == {"QUERY_HOST"}
-
-
-def test_status_validation_long_recover_cmd_and_tracker_warnings(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    with pytest.raises(ValidationError, match="unsupported status schema_version"):
-        Status(schema_version=99, framework="contoso-framework", job="prices", phase="started", side_effects="none")
-    with pytest.raises(ValidationError, match="must set both outcome and exit_code"):
-        Status(framework="contoso-framework", job="prices", phase="done", side_effects="none")
-    with pytest.raises(ValidationError, match="must not set outcome or exit_code"):
-        Status(framework="contoso-framework", job="prices", phase="started", side_effects="none", outcome="ok", exit_code=0)
-
-    huge = Status(framework="contoso-framework", job="prices", phase="done", side_effects="unknown", outcome="partial_publish", exit_code=6, summary="x" * 1000, recover_cmd="resume " + "y" * 3000)
-    dumped = huge.to_json(max_bytes=512)
-    assert len(dumped.encode()) <= 512
-    parsed = read_status(dumped)
-    assert parsed.summary == ""
-    assert parsed.recover_cmd is not None
-    assert parsed.recover_cmd.endswith("...")
-
-    nested = tmp_path / "deep" / "status.json"
-    assert write_status(huge, path=nested)
-    assert len(nested.read_bytes()) <= MAX_BYTES
-
-    tracker = Tracker("contoso-framework", "prices", path=tmp_path / "t.json")
-    tracker.done(ExitCode.OK, side_effects="committed")
-    assert tracker.publishing().side_effects == "unknown"
-    tracker.done(ExitCode.PARTIAL_PUBLISH, side_effects="partial")
-    assert tracker.publishing().side_effects == "partial"
-
-    unwritable = tmp_path / "is_a_dir"
-    unwritable.mkdir()
-    failing_tracker = Tracker("contoso-framework", "prices", path=unwritable)
-    with caplog.at_level(logging.WARNING, logger="fi_core.status"):
-        failing_tracker.start()
-    assert "could not write status" in caplog.text

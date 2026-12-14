@@ -954,3 +954,17 @@ def test_after_validator_cannot_truncate_int_drop_date_time_or_null_key() -> Non
 
     with pytest.raises(InvalidData, match="key may have no null"):
         conform(pa.table({"k": ["A"]}), NullKey, name="nk", key=("k",))
+
+
+def test_scale_zero_decimal_converts_to_bool_like_oracle_number_1() -> None:
+    class Flag(Row):
+        ok: bool | None
+
+    table = pa.table({"ok": pa.array([Decimal(0), Decimal(1), None], pa.decimal128(1, 0))})
+    assert conform(table, Flag, name="flags")[0].to_pylist() == [{"ok": False}, {"ok": True}, {"ok": None}]
+
+    with pytest.raises(InvalidData, match="only 0 and 1 are"):
+        conform(pa.table({"ok": pa.array([Decimal(2)], pa.decimal128(1, 0))}), Flag, name="flags")
+
+    with pytest.raises(SchemaError, match="cannot become bool"):
+        conform(pa.table({"ok": pa.array([Decimal("1.00")], pa.decimal128(4, 2))}), Flag, name="flags")

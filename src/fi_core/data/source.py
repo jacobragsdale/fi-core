@@ -1,8 +1,9 @@
 """What a source is: the protocol every backend meets, and its vocabulary. Pure: the drivers that implement it live in
-`fi_core.drivers`, `fi_core.files` and `fi_core.http`.
+`fi_core.drivers` and `fi_core.files`.
 
 A source answers `fetch(query, binds)` with an Arrow table (or, from an older custom adapter, raw columns), and
-`fi_core.data` validates it, so every source is held to the same rows. `read_only()` scopes several fetches to one
+`fi_core.data` validates it, so every source is held to the same rows. A query a source does not read (a `FileQuery`
+to a SQL source) raises `TypeError`. `read_only()` scopes several fetches to one
 read-only transaction, so reads that depend on each other see one moment of the source. A source classifies its own
 failures: one worth retrying raises `Transient`, and only the loader retries, so its deadline holds; a source never
 retries a read itself."""
@@ -18,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from fi_core.errors import Unavailable
 
 if TYPE_CHECKING:
-    from fi_core.data.dataset import Http
+    from fi_core.data.dataset import FileQuery
 
 __all__ = ["Bind", "Columns", "Source", "SourceConfig", "TooManyRowsError", "Transient"]
 
@@ -29,7 +30,7 @@ type Columns = dict[str, list[object]]
 
 
 class Source(Protocol):
-    def fetch(self, query: str | Http, binds: Mapping[str, Bind], /) -> pa.Table | Columns: ...
+    def fetch(self, query: str | FileQuery, binds: Mapping[str, Bind], /) -> pa.Table | Columns: ...
 
     def read_only(self) -> AbstractContextManager[Source]:
         """A source whose fetches share one read-only transaction until the block ends. Its fetches may come from several
@@ -75,7 +76,7 @@ class SourceConfig(BaseModel):
     model_config = ConfigDict(extra="allow", frozen=True, validate_default=True, allow_inf_nan=False, use_attribute_docstrings=True, hide_input_in_errors=True)
 
     kind: str
-    """`oracle`, `mssql`, `file`, `http`, `parquet-table`, or an adapter class's import path, `package.module:ClassName`."""
+    """`oracle`, `mssql`, `file`, `parquet-table`, or an adapter class's import path, `package.module:ClassName`."""
     max_concurrent: Annotated[int, Field(ge=1)] = 4
     """Calls this process has open to the source at once; the loader holds the rest."""
     timeout_s: Annotated[float, Field(gt=0)] = 120.0

@@ -16,7 +16,7 @@ import json
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -92,6 +92,34 @@ def _date_in(file: Root) -> date:
     return date.fromisoformat(value)
 
 
+def _one_day(interval: object, file: Root) -> date | None:
+    """`start..end`, as dates or UTC datetimes: the day when it is `[day 00:00Z, day+1 00:00Z)`, else None."""
+    if interval is None:
+        return None
+    if not isinstance(interval, str) or interval.count("..") != 1:
+        msg = f"{file.location}: its interval {interval!r} is not START..END"
+        raise ValueError(msg)
+    bounds = [_utc_instant(part.strip(), file) for part in interval.split("..")]
+    start, end = bounds
+    if start is None or end is None or start.time() != time() or end - start != timedelta(days=1):
+        return None
+    return start.date()
+
+
+def _utc_instant(text: str, file: Root) -> datetime | None:
+    """A bound of an interval as a UTC instant: a date is its UTC midnight; a naive datetime, in no zone, is None."""
+    try:
+        if len(text) == len("YYYY-MM-DD"):
+            return datetime.combine(date.fromisoformat(text), time(), tzinfo=UTC)
+        moment = datetime.fromisoformat(text)
+    except ValueError as error:
+        msg = f"{file.location}: {text!r} in its interval is not an ISO 8601 date or datetime"
+        raise ValueError(msg) from error
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        return None
+    return moment.astimezone(UTC)
+
+
 @dataclass(frozen=True)
 class FolderLayer:
     root: Root
@@ -163,7 +191,14 @@ class SnapshotLayer:
         return frame(table), dropped
 
     def as_of_date(self) -> date | None:
-        return _date_in(self.root / "run.json")
+        """The run's `as_of_date`; else the day its `interval` covers, when that is exactly one whole UTC day. A run
+        over several days, or over none, has no single date: None."""
+        file = self.root / "run.json"
+        found: object = json.loads(file.read_bytes())
+        record = cast("Mapping[str, object]", found) if isinstance(found, dict) else {}
+        if record.get("as_of_date") is None and "interval" in record:
+            return _one_day(record["interval"], file)
+        return _date_in(file)
 
 
 class Patched(BaseModel):

@@ -1,7 +1,6 @@
-"""`fi_core.diff` and `fi_core.data.shadow`: how two frames of one table differ, and the shadow report built on it."""
+"""`fi_core.diff`: how two frames of one table differ."""
 
 import json
-import pickle
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Annotated, Literal
@@ -12,7 +11,6 @@ import pyarrow.parquet as pq
 import pytest
 
 from fi_core.data import Precision, Row, conform, frame
-from fi_core.data.shadow import ShadowRoute, failed, reconcile
 from fi_core.diff import DIFF_COLUMNS, diff_frames, empty_diffs, format_line
 
 
@@ -304,85 +302,6 @@ def test_a_utc_timestamp_is_json_with_its_offset() -> None:
     after = before.assign(at=before["at"] + pd.Timedelta(seconds=1))
 
     assert diff_frames(before, after, key=("item_id",)).diffs["before"].tolist() == ['"2026-11-05T09:00:00+00:00"']
-
-
-# shadow
-
-
-ROUTE = ShadowRoute("sql", "files", atol={"weight": 1e-3})
-
-
-def test_a_route_keeps_mapping_tolerances_as_sorted_pairs_and_pickles() -> None:
-    route = ShadowRoute("sql", "files", atol={"weight": 1e-3, "price": 0.01}, rtol={"weight": 1e-5})
-
-    assert route.atol == (("price", 0.01), ("weight", 1e-3))
-    assert route.atols == {"price": 0.01, "weight": 1e-3}
-    assert route.rtol == (("weight", 1e-5),)
-    assert route.rtols == {"weight": 1e-5}
-    assert pickle.loads(pickle.dumps(route)) == route  # noqa: S301 -- our own bytes
-    assert ShadowRoute("sql", "files", 1, 0.5).atol == 1.0
-    assert ShadowRoute("sql", "files", 1, 0.5).rtol == 0.5
-
-
-@pytest.mark.parametrize(
-    ("primary", "shadow", "atol", "rtol"),
-    [
-        ("sql", "sql", 0.0, 0.0),
-        ("", "files", 0.0, 0.0),
-        ("sql", "files", -1.0, 0.0),
-        ("sql", "files", float("nan"), 0.0),
-        ("sql", "files", {"weight": float("inf")}, 0.0),
-        ("sql", "files", True, 0.0),
-        ("sql", "files", 0.0, False),
-        ("sql", "files", (("weight", 0.1), ("weight", 0.2)), 0.0),
-    ],
-    ids=["same-provider", "unnamed", "negative", "nan", "infinite-column", "bool-atol", "bool-rtol", "duplicate-pair"],
-)
-def test_a_route_is_refused_when_it_cannot_compare(primary: str, shadow: str, atol: float | dict[str, float] | tuple[tuple[str, float], ...], rtol: float | dict[str, float]) -> None:
-    with pytest.raises(ValueError, match="ShadowRoute"):
-        ShadowRoute(primary, shadow, atol, rtol)
-
-
-def test_reconcile_reports_the_primary_as_before_and_the_shadow_as_after() -> None:
-    shadow = pd.concat([holdings().iloc[1:], holdings(portfolio=["P3"] * 3).iloc[:1]], ignore_index=True)
-    shadow.loc[0, "weight"] = 0.5004
-    shadow.loc[1, "quantity"] = 31
-
-    report = reconcile(holdings(), shadow, dataset="holdings", route=ROUTE, key=KEY, as_of_date=date(2026, 11, 5))
-
-    assert (report.dataset, report.primary, report.shadow, report.as_of_date) == ("holdings", "sql", "files", date(2026, 11, 5))
-    assert (report.primary_rows, report.shadow_rows, report.matched_rows) == (3, 3, 1)
-    assert (report.only_in_primary, report.only_in_shadow, report.value_diffs) == (1, 1, 1)
-    assert not report.ok
-    assert report.error is None
-    changed = report.diffs[report.diffs["kind"] == "changed"].iloc[0]
-    assert (changed["column"], changed["before"], changed["after"]) == ("quantity", "30", "31")
-
-
-def test_reconcile_of_equal_frames_is_ok() -> None:
-    assert reconcile(holdings(), holdings(), dataset="holdings", route=ROUTE, key=KEY).ok
-
-
-def test_shadow_summary_without_key_formats_rows_instead_of_nan() -> None:
-    before = pd.DataFrame({"portfolio": ["P1", "P2"], "quantity": [10, 20]})
-    after = pd.DataFrame({"portfolio": ["P1", "P3"], "quantity": [10, 30]})
-
-    report = reconcile(before, after, dataset="holdings", route=ShadowRoute("sql", "files"), key=())
-    summary = report.summary()
-
-    assert "added nan" not in summary
-    assert "removed nan" not in summary
-    assert 'added {"portfolio": "P3", "quantity": 30}' in summary
-    assert 'removed {"portfolio": "P2", "quantity": 20}' in summary
-
-
-def test_failed_keeps_the_primarys_rows_and_says_why() -> None:
-    report = failed(holdings(), dataset="holdings", route=ROUTE, error=TimeoutError("the share did not answer"))
-
-    assert (report.primary_rows, report.shadow_rows, report.only_in_primary, report.matched_rows) == (3, 0, 3, 0)
-    assert report.error == "TimeoutError: the share did not answer"
-    assert not report.ok
-    assert list(report.diffs.columns) == list(DIFF_COLUMNS)
 
 
 def test_an_int_past_two_to_the_53_stays_exact_beside_an_added_row() -> None:

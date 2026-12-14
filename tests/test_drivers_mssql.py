@@ -8,13 +8,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, override
 
 import mssql_python
 import pyarrow as pa
 import pytest
 
-from fi_core.data import Dataset, MaxLength, Precision, Row, Zone, conform
+from fi_core.data import Dataset, FileQuery, MaxLength, Precision, Row, Zone, conform
 from fi_core.data.loader import Loader, Policy
 from fi_core.data.source import Source, TooManyRowsError, Transient
 from fi_core.data.table import Destination, Within
@@ -58,6 +58,8 @@ class Server:
     sizes: list[list[int | tuple[int, ...]]] = field(default_factory=list)
     readers: list[Reader] = field(default_factory=list)
     connects: list[tuple[MssqlConfig, bool]] = field(default_factory=list)
+    timeouts: list[int] = field(default_factory=list)
+    """The connection's statement timeout as each statement ran."""
     connect_fails: BaseException | None = None
     rollback_fails: BaseException | None = None
     short: int = 0
@@ -80,9 +82,12 @@ class Server:
 class Cursor:
     server: Server
     rowcount: int = -1
+    connection: Connection | None = None
 
     def execute(self, statement: str, /, *parameters: object) -> object:
         self.server.log.append((statement, parameters[0] if parameters else None))
+        if self.connection is not None:
+            self.server.timeouts.append(self.connection.timeout)
         for text, error in self.server.fails.items():
             if text in statement:
                 raise error
@@ -115,9 +120,10 @@ class Cursor:
 @dataclass
 class Connection:
     server: Server
+    timeout: int = 120
 
     def cursor(self) -> Cursor:
-        return Cursor(self.server)
+        return Cursor(self.server, connection=self)
 
     def commit(self) -> None:
         self.server.committed = True
@@ -297,25 +303,34 @@ def test_a_dataset_limit_replaces_the_databases() -> None:
     assert (limited.config.max_rows, limited.config.timeout_s) == (7, 120.0)
 
 
-@pytest.mark.parametrize(("isolation", "level"), [("snapshot", "SNAPSHOT"), ("read_committed", "READ COMMITTED")])
-def test_a_read_only_transaction_sets_its_level_then_begins_and_ends_with_a_rollback_statement(isolation: str, level: str) -> None:
-    server = Server(results=[pa.table({"n": [1]}), pa.table({"n": [2]})])
+def test_a_snapshot_read_sets_its_level_then_begins_and_ends_with_a_rollback_statement() -> None:
+    server = Server(results=[pa.table({"n": [1]}), pa.table({"n": [2]}), pa.table({"n": [3]})])
 
-    with database(server, isolation=isolation).read_only() as transaction, transaction.read_only() as same:
+    with database(server, isolation="snapshot").read_only() as transaction, transaction.read_only() as same:
         transaction.fetch("SELECT 1", {})
-        same.limited(timeout_s=5, max_rows=10).fetch("SELECT 2", {})
+        same.limited(timeout_s=4.2, max_rows=10).fetch("SELECT 2", {})
+        transaction.fetch("SELECT 3", {})
 
-    assert server.statements() == [f"SET TRANSACTION ISOLATION LEVEL {level}", "BEGIN TRANSACTION", "SELECT 1", "SELECT 2", "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION"]
+    assert isinstance(transaction, MssqlTransaction)
+    assert server.statements() == ["SET TRANSACTION ISOLATION LEVEL SNAPSHOT", "BEGIN TRANSACTION", "SELECT 1", "SELECT 2", "SELECT 3", "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION"]
+    # a dataset's own deadline holds for its statement alone: the shared connection's is restored after it
+    assert server.timeouts == [120, 120, 120, 5, 120, 120]
     assert len(server.connects) == 1
 
 
-def test_synapse_serverless_reads_in_no_transaction() -> None:
-    server = Server(results=[pa.table({"n": [1]})])
+@pytest.mark.parametrize("isolation", ["read_committed", "none"])
+def test_a_read_committed_or_synapse_read_holds_no_connection_and_begins_no_transaction(isolation: str) -> None:
+    server = Server(results=[pa.table({"n": [1]}), pa.table({"n": [2]})])
+    source = database(server, isolation=isolation)
 
-    with database(server, isolation="none").read_only() as transaction:
-        transaction.fetch("SELECT 1", {})
+    with source.read_only() as reads:
+        assert reads is source  # its fetches open their own connections, and run at once
+        reads.fetch("SELECT 1", {})
+        reads.limited(timeout_s=5, max_rows=10).fetch("SELECT 2", {})
 
-    assert server.statements() == ["SELECT 1"]
+    assert server.statements() == ["SELECT 1", "SELECT 2"]
+    assert len(server.connects) == 2
+    assert server.closed == 2
 
 
 def test_a_rollback_on_a_dead_connection_never_hides_the_querys_error(caplog: pytest.LogCaptureFixture) -> None:
@@ -632,7 +647,8 @@ def test_describe_of_a_table_that_is_not_there_is_none() -> None:
 def test_a_transaction_keeps_its_limits_unless_a_dataset_gives_max_rows() -> None:
     server = Server(results=[pa.table({"n": [1]})])
     transaction = MssqlTransaction(Connection(server), 10)
-    assert transaction.limited(timeout_s=1, max_rows=None) is transaction
+    assert transaction.limited(timeout_s=None, max_rows=None) is transaction
+    assert transaction.limited(timeout_s=1, max_rows=None).timeout_s == 1
     assert transaction.fetch("SELECT 1", {}).num_rows == 1
 
 
@@ -691,3 +707,49 @@ def test_read_only_setup_transient_write_target_logging_and_stage_cleanup(caplog
     # Arrow slices chunk before binding
     chunks = list(_sql.arrow_slices(prices({}, {"security_id": "XS2"}), size=1))
     assert [chunk.num_rows for chunk in chunks] == [1, 1]
+
+
+def test_send_sizes_strings_in_utf16_units_whatever_their_characters() -> None:
+    server = Server()
+    cursor = Connection(server).cursor()
+    astral = "😀" * (INLINE_UNITS // 2)  # 4,000 units: the longest that binds inline
+    rows = [("plain",), ("é日本",), ("a😀b",), (None,), ("\ud800",), (astral,), (astral + "x",)]
+
+    assert send(cursor, ["str"], "INSERT INTO t (s) VALUES (?)", rows) == len(rows)
+
+    nvarchar = int(mssql_python.SQL_WVARCHAR)
+    assert server.sizes == [[(nvarchar, INLINE_UNITS, 0)], [(nvarchar, 0, 0)]]  # one batch, then the long row alone
+    assert server.log[0][1] == rows[:6]
+
+
+def test_a_sql_source_refuses_a_file_query() -> None:
+    server = Server()
+    with pytest.raises(TypeError, match="a SQL source reads SQL, not FileQuery"):
+        database(server).fetch(FileQuery("prices.csv"), {})
+    assert server.connects == []
+
+
+def test_stage_count_accepts_non_sequence_iterable_driver_row() -> None:
+    """`mssql_python.row.Row` is iterable and indexable, not a `collections.abc.Sequence`."""
+
+    class DriverRow:
+        def __init__(self, value: int) -> None:
+            self._value = value
+
+        def __iter__(self) -> Iterator[object]:
+            yield self._value
+
+    class DriverCursor(Cursor):
+        @override
+        def fetchone(self) -> object:
+            return DriverRow(self.server.counted.pop(0))
+
+    class DriverConnection(Connection):
+        @override
+        def cursor(self) -> Cursor:
+            return DriverCursor(self.server, connection=self)
+
+    assert not isinstance(DriverRow(1), Sequence)
+    server = Server(counted=[1], touched={"UPDATE": 1, "INSERT INTO dbo.prices": 0})
+    tbl = MssqlWriter(DriverConnection(server), 10).table("dbo.prices", Price, ("day", "security_id"))
+    assert tbl.upsert(prices({})) == 1

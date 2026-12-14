@@ -34,12 +34,10 @@ import pyarrow as pa
 from pydantic import BaseModel, ConfigDict
 
 from fi_core import _arrow
-from fi_core.data._records import records_table
-from fi_core.data.dataset import Cursor, Dataset, Http, HttpClient, NextLink, Part, Provider, Query, TablePart
+from fi_core.data.dataset import Dataset, FileQuery, Part, Provider, Query, TablePart
 from fi_core.data.graph import checked
 from fi_core.data.layers import Layer, Patched, Patches, TableFetch, answering, select_portfolios
 from fi_core.data.row import columns, convert_column, empty_table, frame, table_from_conformed
-from fi_core.data.shadow import ShadowReport, ShadowRoute, failed, reconcile
 from fi_core.data.source import Bind, Columns, Source, TooManyRowsError, Transient
 from fi_core.errors import InvalidData, SchemaError, Unavailable
 from fi_core.logs import brief, ms_since, timed, to_json, utc_now
@@ -170,9 +168,6 @@ class DatasetRead(BaseModel):
     retries: int = 0
     fetched_at: datetime | None = None
     """When its source was first asked for it; None where a layer or a cache answered it."""
-    shadow_diffs: int | None = None
-    shadow_error: str | None = None
-    """Why its shadow failed to load; None when it loaded, or has no shadow."""
 
 
 def _earlier(a: datetime | None, b: datetime | None) -> bool:
@@ -232,12 +227,6 @@ def backoff(attempt: int) -> float:
     return float(min(2**attempt, 30))
 
 
-@dataclass(frozen=True)
-class _Context:
-    binds: Mapping[str, Bind]
-    http: HttpClient
-
-
 def _missing(name: str, reader: str) -> str:
     return f"{reader} reads from {name}, which is not defined: define it in the environments file"
 
@@ -265,9 +254,8 @@ class Loader:
     layers: Sequence[Layer] = ()
     """The environment's data folders, which answer a dataset after a load's own layers and before its source."""
     default_provider: str | None = None
-    providers: Mapping[str, str | ShadowRoute] = field(default_factory=dict)
-    """Per-dataset provider choices, or shadow routes."""
-    on_shadow: Callable[[ShadowReport], None] | None = None
+    providers: Mapping[str, str] = field(default_factory=dict)
+    """Per-dataset provider choices."""
     cache: Cache | None = None
     environment: str | None = None
     """Optional environment name, included in `Dataset.cache_key` so environments never collide."""
@@ -285,9 +273,6 @@ class Loader:
             reason = "dataset pinned provider" if dataset.pinned else "single-source dataset"
             return (dataset.default_provider if dataset.pinned else None), dataset.provider(), reason
         if (route := self.providers.get(dataset.name)) is not None:
-            if isinstance(route, ShadowRoute):
-                dataset.provider(route.shadow)  # a missing shadow fails now, not at the first load
-                return route.primary, dataset.provider(route.primary), f"environment shadow route ({route.primary} vs {route.shadow})"
             return route, dataset.provider(route), "environment per-dataset override"
         if self.default_provider is not None and self.default_provider in dataset.providers:
             return self.default_provider, dataset.providers[self.default_provider], "environment default provider"
@@ -299,15 +284,9 @@ class Loader:
         name, spec, _ = self.resolve_with_reason(dataset, provider)
         return name, spec
 
-    def shadow_route(self, dataset: Dataset) -> ShadowRoute | None:
-        if dataset.pinned or not dataset.providers:
-            return None
-        route = self.providers.get(dataset.name)
-        return route if isinstance(route, ShadowRoute) else None
-
     def load_arrow(self, dataset: Dataset, /, *, fresh: bool = False, **binds: LoadBind) -> pa.Table:
         """One dataset as a canonical Arrow table (`arrow_schema(dataset.row)`), held to all its rules, from the first
-        of `self.layers` that has it, else the cache, else its provider (reconciling a shadow where one is routed)."""
+        of `self.layers` that has it, else the cache, else its provider."""
         active = self._with_deadline()
         plain = _plain_binds(dataset, binds)
         if (layer := next((entry for entry in active.layers if entry.answers(dataset)), None)) is not None:
@@ -321,15 +300,11 @@ class Loader:
                 active.reads.set(dataset.name, DatasetRead(source=source, provider=None, layer=layer.name, rows=table.num_rows))
             return table
         table, _ = active._cached_table(dataset, plain, lambda: active._load_resolved_table(dataset, plain, provider=None, record=True), fresh=fresh)  # noqa: SLF001 -- same class
-        if (route := active.shadow_route(dataset)) is not None:
-            report = active._reconcile(dataset, frame(table), plain, route)  # noqa: SLF001 -- same class
-            if active.on_shadow is not None:
-                active.on_shadow(report)
         return table
 
     def load(self, dataset: Dataset, /, *, fresh: bool = False, **binds: LoadBind) -> pd.DataFrame:
         """One dataset, held to all its rules, from the first of `self.layers` that has it, else the cache, else its
-        provider (reconciling a shadow where one is routed). Lists may be given where tuples are meant."""
+        provider. Lists may be given where tuples are meant."""
         return frame(self.load_arrow(dataset, fresh=fresh, **binds))
 
     def caches(self, dataset: Dataset, *, fresh: bool = False) -> bool:
@@ -365,14 +340,6 @@ class Loader:
         part = load()
         self.cache.put(key, dataset, part[0])
         return part
-
-    def compare(self, dataset: Dataset, route: ShadowRoute, **binds: LoadBind) -> ShadowReport:
-        """Two providers of `dataset`, loaded with the same binds, compared by key."""
-        active = self._with_deadline()
-        plain = _plain_binds(dataset, binds)
-        primary, _ = active._load_resolved_table(dataset, plain, provider=route.primary, record=False)  # noqa: SLF001 -- same class
-        shadow, _ = active._load_resolved_table(dataset, plain, provider=route.shadow, record=False)  # noqa: SLF001 -- same class
-        return reconcile(frame(primary), frame(shadow), dataset=dataset.name, route=route, key=dataset.key, as_of_date=_as_of(plain))
 
     def fetch_table(self, dataset: Dataset, binds: Mapping[str, Bind], *, provider: str | None = None, record: bool = True) -> TablePart:
         """One call of a dataset as a validated Arrow table. Rules across the calls of one load are `Dataset.finish_table`'s."""
@@ -482,32 +449,6 @@ class Loader:
             calls = [group.submit(self.fetch_table, dataset, {**binds, str(dataset.batch_on): cast("Bind", chunk)}, provider=provider, record=record) for chunk in chunks]
         return dataset.finish_table([call.result() for call in calls], _as_of(binds))
 
-    def _reconcile(self, dataset: Dataset, primary: pd.DataFrame, binds: Mapping[str, Bind], route: ShadowRoute) -> ShadowReport:
-        """The shadow, loaded and compared with `primary`. Its failure is logged and reported, never raised, and
-        isolated from the outer `TaskGroup` stop signal so a shadow failure never cancels sibling primary loads."""
-        as_of_date = _as_of(binds)
-        token = _stop.set(None)
-        try:
-            shadow, _ = self._load_resolved_table(dataset, binds, provider=route.shadow, record=False)
-            report = reconcile(primary, frame(shadow), dataset=dataset.name, route=route, key=dataset.key, as_of_date=as_of_date)
-        except Exception as error:  # noqa: BLE001 -- a shadow's failure is isolated from the primary load, and reported
-            log.warning("shadow provider %s failed for %s: %s", route.shadow, dataset.name, error, extra={"dataset": dataset.name, "primary": route.primary, "shadow": route.shadow})
-            return failed(primary, dataset=dataset.name, route=route, error=error, as_of_date=as_of_date)
-        finally:
-            _stop.reset(token)
-        if report.ok:
-            log.info("shadow matched", extra={"dataset": dataset.name, "primary": route.primary, "shadow": route.shadow, "rows": report.primary_rows})
-        else:
-            log.warning(
-                "shadow found %d differences for %s (%s vs %s)",
-                len(report.diffs),
-                dataset.name,
-                route.primary,
-                route.shadow,
-                extra={"only_in_primary": report.only_in_primary, "only_in_shadow": report.only_in_shadow, "value_diffs": report.value_diffs},
-            )
-        return report
-
     def _source(self, name: str, reader: str) -> Source:
         if (found := self.scoped.get(name)) is not None:
             return found
@@ -536,7 +477,7 @@ class Loader:
                 if (timeout is not None or max_rows is not None) and isinstance(source, Limited):
                     source = source.limited(timeout_s=timeout, max_rows=max_rows)
                 try:
-                    table = _as_arrow(_call(source, spec.query, binds, spec.source), what=_label(spec), dataset=dataset, keep=keep)
+                    table = _as_arrow(_call(source, spec.query, binds), what=_label(spec), dataset=dataset, keep=keep)
                     break
                 except Transient as error:
                     if attempt >= policy.retries:
@@ -555,7 +496,8 @@ class Loader:
             table, defer_cut = _filter_whole_per(table, dataset, batch)
         if policy.sparse:
             table = _with_absent_nulls(table, dataset)
-        read = DatasetRead(source=f"file:{spec.query}" if spec.source == "file" else spec.source, provider=provider, fetched_at=fetched_at, retries=attempt)
+        file = spec.query.path if isinstance(spec.query, FileQuery) else spec.query
+        read = DatasetRead(source=f"file:{file}" if spec.source == "file" else spec.source, provider=provider, fetched_at=fetched_at, retries=attempt)
         with timed(log, "validated", dataset=dataset.name):
             validated, dropped = dataset.validate_table(table)
         if defer_cut or not self.whole(spec.source):
@@ -583,16 +525,9 @@ class Loader:
             self.sleep(seconds)
 
 
-def _call(source: Source, query: Query, binds: Mapping[str, Bind], name: str) -> pa.Table | Columns | pd.DataFrame | list[dict[str, object]]:
-    """Ask `source` for `query`; a fetch function is called with the source, opened, instead."""
-    if isinstance(query, Path):
-        return source.fetch(str(query), binds)
-    if isinstance(query, str | Http):
-        return source.fetch(query, binds)
-    if not isinstance(source, HttpClient):
-        msg = f"a fetch function reads through an HTTP client, and source {name} is a {type(source).__name__}"
-        raise TypeError(msg)
-    return query(_Context(binds=MappingProxyType(dict(binds)), http=source))
+def _call(source: Source, query: Query, binds: Mapping[str, Bind]) -> pa.Table | Columns:
+    """Ask `source` for `query`."""
+    return source.fetch(str(query) if isinstance(query, Path) else query, binds)
 
 
 def _kept_input_columns(dataset: Dataset, spec: Provider) -> frozenset[str] | None:
@@ -608,39 +543,8 @@ def _kept_input_columns(dataset: Dataset, spec: Provider) -> frozenset[str] | No
     return frozenset(needed)
 
 
-def _as_arrow(result: pa.Table | Columns | pd.DataFrame | list[dict[str, object]], *, what: str, dataset: Dataset, keep: frozenset[str] | None) -> pa.Table:
-    if isinstance(result, pa.Table):
-        return result
-    if isinstance(result, list):
-        return records_table(result, what=what)
-    if isinstance(result, pd.DataFrame):
-        return _dataframe_to_arrow(result, what=what, dataset=dataset, keep=keep)
-    return _columns_to_arrow(result, what=what, dataset=dataset, keep=keep)
-
-
-def _dataframe_to_arrow(data: pd.DataFrame, *, what: str, dataset: Dataset, keep: frozenset[str] | None) -> pa.Table:
-    if not len(data.columns) and not len(data):
-        return pa.table({})
-    selected = [(column, str(column)) for column in data.columns if keep is None or str(column) in keep]
-    names = [label for _, label in selected]
-    if repeated := sorted({column for column in names if names.count(column) > 1}):
-        msg = f"{what}: columns repeated: {', '.join(repeated)}"
-        raise SchemaError(msg, reasons=(msg,))
-    if not selected and len(data.columns):
-        missing = [col.name for col in columns(dataset.row)]
-        msg = f"{dataset.name} does not match {dataset.row.__name__}: missing columns {', '.join(missing)}"
-        raise SchemaError(msg, reasons=tuple(f"{name}: missing, and {dataset.row.__name__} has no default for it" for name in missing))
-    arrays: dict[str, pa.Array] = {}
-    problems: list[str] = []
-    for column, label in selected:
-        try:
-            arrays[label] = pa.array(data[column], from_pandas=True)
-        except (pa.ArrowInvalid, pa.ArrowTypeError) as error:
-            problems.append(f"{label}: {_first_line(error)}")
-    if problems:
-        msg = f"{what} cannot convert to Arrow:\n" + "\n".join(f"  - {problem}" for problem in problems)
-        raise SchemaError(msg, reasons=tuple(problems))
-    return pa.table(arrays)
+def _as_arrow(result: pa.Table | Columns, *, what: str, dataset: Dataset, keep: frozenset[str] | None) -> pa.Table:
+    return result if isinstance(result, pa.Table) else _columns_to_arrow(result, what=what, dataset=dataset, keep=keep)
 
 
 def _columns_to_arrow(data: Columns, *, what: str, dataset: Dataset, keep: frozenset[str] | None) -> pa.Table:
@@ -691,8 +595,7 @@ def _with_absent_nulls(table: pa.Table, dataset: Dataset) -> pa.Table:
 
 
 def _label(spec: Provider) -> str:
-    query = spec.query
-    return str(query) if isinstance(query, str | Path | Http) else f"fetch {getattr(query, '__qualname__', repr(query))}"
+    return str(spec.query)
 
 
 def _no_drops() -> pd.DataFrame:
@@ -768,7 +671,6 @@ class Loaded:
     dropped: dict[str, pd.DataFrame]
     """The rows each dataset dropped, as text with their reasons, for a dataset that dropped any."""
     patches: list[Patched] = field(default_factory=list)
-    shadow: dict[str, ShadowReport] = field(default_factory=dict)
     tables: dict[str, pa.Table] = field(default_factory=dict)
     """Canonical Arrow tables (`arrow_schema(dataset.row)`) for every loaded dataset."""
 
@@ -860,7 +762,6 @@ def load_all(
         portfolios=list(ids),
         dropped=dropped,
         patches=list(patches.applied) if patches else [],
-        shadow=dict(sorted(land.shadow.items())),
         tables={name: table for name, (table, _, _) in finished.items()},
     )
 
@@ -903,7 +804,7 @@ def _load_order(datasets: Mapping[str, Dataset]) -> list[str]:
 
 @dataclass
 class _Landing:
-    """Each dataset as it lands: read from its layer or its source, patched, reconciled where shadowed, and recorded."""
+    """Each dataset as it lands: read from its layer or its source, patched, and recorded."""
 
     loader: Loader
     patches: Patches | None
@@ -912,14 +813,12 @@ class _Landing:
     portfolios: tuple[str, ...] | None
     fresh: bool = False
     records: dict[str, DatasetRead] = field(default_factory=dict)
-    shadow: dict[str, ShadowReport] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def assembled(self, dataset: Dataset, batches: Sequence[Future[dict[str, TablePart]]]) -> _LandedPart:
         start = time.perf_counter()
         part = dataset.finish_table([batch.result()[dataset.name] for batch in batches], _as_of(self.scope))
-        ids = self.portfolios if self.portfolios is not None else ()
-        return self._landed(dataset, part, start, shadow_binds={**self.scope, PORTFOLIOS: ids})
+        return self._landed(dataset, part, start)
 
     def needing(self, dataset: Dataset, needed: Mapping[str, Future[_LandedPart]]) -> _LandedPart:
         frames = {name: future.result()[1] for name, future in needed.items()}
@@ -937,38 +836,21 @@ class _Landing:
         if dataset.per is not None and self.portfolios is not None:
             binds[PORTFOLIOS] = self.portfolios
         part = self.loader._cached_table(dataset, binds, lambda: self.loader._load_resolved_table(dataset, binds, provider=None, record=True), fresh=self.fresh)  # noqa: SLF001 -- the module's own helper
-        return self._landed(dataset, part, start, shadow_binds=binds)
+        return self._landed(dataset, part, start)
 
-    def _shadowed(self, dataset: Dataset, primary: pd.DataFrame, binds: Mapping[str, Bind]) -> ShadowReport | None:
-        if (route := self.loader.shadow_route(dataset)) is None:
-            return None
-        report = self.loader._reconcile(dataset, primary, binds, route)  # noqa: SLF001 -- the module's own helper
-        if self.loader.on_shadow is not None:
-            self.loader.on_shadow(report)
-        return report
-
-    def _landed(self, dataset: Dataset, part: TablePart, start: float, *, shadow_binds: Mapping[str, Bind] | None = None) -> _LandedPart:
+    def _landed(self, dataset: Dataset, part: TablePart, start: float) -> _LandedPart:
         table, dropped = part
         as_of = _as_of(self.scope)
-        shadow: ShadowReport | None = None
-        if shadow_binds is not None and self.loader.shadow_route(dataset) is not None:
-            shadow = self._shadowed(dataset, frame(table), shadow_binds)
         if self.patches is not None:
             table = self.patches.apply_table(dataset, table, as_of_date=as_of, portfolios=self.portfolios)
         rows = frame(table)
         layer = self.layered.get(dataset.name)
         called = self.loader.reads.get(dataset.name) if self.loader.reads else None
-        diffs = len(shadow.diffs) if shadow is not None and shadow.error is None else None
-        error = shadow.error if shadow is not None else None
-        record = (called or DatasetRead()).model_copy(
-            update={"rows": table.num_rows, "dropped": len(dropped), "seconds": round(time.perf_counter() - start, 3), "shadow_diffs": diffs, "shadow_error": error}
-        )
+        record = (called or DatasetRead()).model_copy(update={"rows": table.num_rows, "dropped": len(dropped), "seconds": round(time.perf_counter() - start, 3)})
         if layer is not None:
             record = record.model_copy(update={"layer": layer.name, "provider": None, "source": record.source if record.source is not None and record.source.startswith("file:") else None})
         with self._lock:
             self.records[dataset.name] = record
-            if shadow is not None:
-                self.shadow[dataset.name] = shadow
         return table, rows, dropped
 
 
@@ -980,26 +862,8 @@ def _query_hash(spec: Provider) -> str:
     elif isinstance(query, str):
         path = Path(query)
         query_part = path.read_text(encoding="utf-8") if query.lower().endswith(".sql") and path.is_file() else query
-    elif isinstance(query, Http):
-        paginate: object
-        if isinstance(query.paginate, NextLink):
-            paginate = {"kind": "next_link", "path": query.paginate.path}
-        elif isinstance(query.paginate, Cursor):
-            paginate = {"kind": "cursor", "param": query.paginate.param, "path": query.paginate.path}
-        else:
-            paginate = None
-        query_part = {
-            "path": query.path,
-            "method": query.method,
-            "params": sorted(query.params.items()),
-            "body": query.body,
-            "records_path": query.records_path,
-            "paginate": paginate,
-            "max_pages": query.max_pages,
-            "on_404": query.on_404,
-        }
     else:
-        query_part = f"{getattr(query, '__module__', '')}.{getattr(query, '__qualname__', type(query).__name__)}"
+        query_part = {"path": query.path, "format": query.format, "sep": query.sep, "encoding": query.encoding, "skip_rows": query.skip_rows, "sheet": query.sheet}
     transform_part = f"{getattr(spec.transform, '__module__', '')}.{getattr(spec.transform, '__qualname__', type(spec.transform).__name__)}" if spec.transform is not None else None
     payload = {"source": spec.source, "query": query_part, "rename": sorted(spec.rename.items()), "transform": transform_part}
     return hashlib.sha256(to_json(payload).encode("utf-8")).hexdigest()[:16]

@@ -86,7 +86,29 @@ SAFE_NON_SECRET_SUFFIXES: tuple[str, ...] = (
     "_LOG_LEVEL",
 )
 
-SAFE_NON_SECRET_KEYS: frozenset[str] = frozenset({"host", "port", "schema", "root", "snapshot_root", "timeout_s", "max_rows", "default_channel", "sender", "use_tls", "environment", "log_level"})
+SAFE_NON_SECRET_KEYS: frozenset[str] = frozenset(
+    {
+        "host",
+        "port",
+        "schema",
+        "root",
+        "windows_root",
+        "snapshot_root",
+        "windows_snapshot_root",
+        "timeout_s",
+        "max_rows",
+        "default_channel",
+        "channel",
+        "override_channel",
+        "sender",
+        "from_address",
+        "subject_prefix",
+        "tls",
+        "use_tls",
+        "environment",
+        "log_level",
+    }
+)
 """Lower-case leaf config keys (the last segment of a dotted key path) whose values are not secret."""
 
 

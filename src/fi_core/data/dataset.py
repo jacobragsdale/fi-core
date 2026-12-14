@@ -10,14 +10,13 @@ takes, and the rules its rows meet. A declaration only: importing one opens noth
 | Tuning | `batch_size`, `timeout`, `max_rows`, `cacheable` |
 
 `(source, query)` asks `source` for `query`. For a SQL source a `Path`, or a `str` ending in `.sql`, is a file and any
-other `str` inline SQL; for `file`, a path or URL; for `http`, a `str` is a GET of a path, its `{bind}`s filled and no
-query parameters, and an `Http` is anything more, its parameters in `params`. A callable query, a `FetchFn`, is never passed to a source: the loader opens
-the dataset's source and calls it with a `FetchContext`. A fetch that depends on another dataset says so as any
-dataset does, with `needs` and `.given(...)`, and reads them in `ctx.binds`.
+other `str` inline SQL; for `file`, a path or URL, and a `FileQuery` is a path with how to read it (its format, a CSV's
+separator, encoding and leading rows, a workbook's sheet); an adapter source reads whichever of them it knows.
 
 On a model's or job's class of datasets, a dataset is a descriptor: the class attribute is the `Dataset`, and the
 instance attribute its frame. Its `name`, left empty, is the attribute it is declared under."""
 
+import codecs
 import hashlib
 import inspect
 import json
@@ -27,7 +26,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Literal, Protocol, Self, cast, overload, override, runtime_checkable
+from typing import Literal, Protocol, Self, cast, overload, override
 
 import pandas as pd
 import pyarrow as pa
@@ -35,39 +34,24 @@ import pyarrow as pa
 from fi_core import _arrow
 from fi_core.data.graph import RESERVED, Column, Fill, fits, is_list, need_type
 from fi_core.data.row import OnInvalid, Row, arrow_schema, columns, conform, empty, empty_table, frame
-from fi_core.data.source import Bind
 from fi_core.errors import InvalidData, NotReady, SchemaError
 
-__all__ = [
-    "Check",
-    "Cursor",
-    "Dataset",
-    "Empty",
-    "FetchContext",
-    "FetchFn",
-    "Http",
-    "HttpClient",
-    "HttpResponse",
-    "NextLink",
-    "Part",
-    "Provider",
-    "Query",
-    "TablePart",
-    "describe",
-    "is_fetch",
-    "sql_binds",
-]
+__all__ = ["Check", "Dataset", "Empty", "FileFormat", "FileQuery", "Part", "Provider", "Query", "TablePart", "describe", "sql_binds"]
 
 type Empty = Literal["not_ready", "error", "allow"]
 """What a load of no rows means: `not_ready`, the data has not landed (exit 3); `error`, a bug (exit 5); `allow`, fine."""
-type Check = Callable[[pd.DataFrame], None] | Callable[[pd.DataFrame, date], None]
+type Check = Callable[[pd.DataFrame], Sequence[str] | None] | Callable[[pd.DataFrame, date], Sequence[str] | None]
+"""Rules across rows: raises (`ValueError`, `NotReady`, `InvalidData`) or returns the reasons rows disagree, none when
+they agree. A check returns `None` or a sequence of `str`."""
 type Part = tuple[pd.DataFrame, pd.DataFrame]
 """Rows that passed, as the dataset's frame, and those dropped, as text with their `reason`."""
 type TablePart = tuple[pa.Table, pd.DataFrame]
 """Rows that passed, as the dataset's canonical Arrow table, and those dropped, as text with their `reason`."""
 
-_HTTP_METHODS = frozenset({"GET", "POST"})
-_HTTP_ON_404 = frozenset({"error", "not_ready", "empty"})
+type FileFormat = Literal["parquet", "csv", "json", "jsonl", "xlsx"]
+"""How a `file` source reads a file: by its suffix, unless a `FileQuery` names its format."""
+
+_FILE_FORMATS = frozenset({"parquet", "csv", "json", "jsonl", "xlsx"})
 
 
 def _check_positive_int(value: int | None, field_name: str, where: str) -> None:
@@ -83,84 +67,46 @@ def _check_positive_float(value: float | None, field_name: str, where: str) -> N
 
 
 @dataclass(frozen=True)
-class NextLink:
-    """Pages linked from each response: the next page's URL is the value at `path`, a dot-path, until it is null."""
+class FileQuery:
+    """A query for a `file` source that is more than a path. `path` may name binds, as a `str` query does, and is
+    read as `format` says, else as its suffix says. `sep`, `skip_rows` and `encoding` say how to read a CSV (rows
+    skipped come before its header; `encoding` reads JSON and JSONL too), `sheet` and `skip_rows` a workbook (`.xlsx`,
+    the `[excel]` extra): the sheet's name, or its position from 0. Every CSV or workbook cell reads as text, so the row
+    types it, as a CSV's does."""
 
     path: str
-
-
-@dataclass(frozen=True)
-class Cursor:
-    """Pages by cursor: send `param` set to the value at `path`, a dot-path in each response, until it is null."""
-
-    param: str
-    path: str
-
-
-@dataclass(frozen=True)
-class Http:
-    """A query for an `http` source that is more than a GET of a path. Strings in `path`, `params` and `body` may name
-    binds, as `"/v1/prices/{as_of_date}"`; only `params` are sent as query parameters."""
-
-    path: str
-    method: Literal["GET", "POST"] = "GET"
-    params: Mapping[str, str] = field(default_factory=dict)
-    body: object | None = None
-    """JSON."""
-    records_path: str | None = None
-    """The dot-path of the records in each response; None: the response is the records."""
-    paginate: NextLink | Cursor | None = None
-    max_pages: int = 1000
-    on_404: Literal["error", "not_ready", "empty"] = "error"
-    """What a 404 on the first page means: an error, data not landed, or no rows. On a later page it is an error."""
+    _: KW_ONLY
+    format: FileFormat | None = None
+    sep: str = ","
+    encoding: str = "utf-8-sig"
+    skip_rows: int = 0
+    sheet: str | int = 0
 
     def __post_init__(self) -> None:
-        if self.method not in _HTTP_METHODS:
-            msg = f"Http method must be one of {sorted(_HTTP_METHODS)}, got {self.method!r}"
+        where = f"FileQuery({self.path!r})"
+        if not isinstance(self.path, str) or not self.path.strip():
+            msg = f"{where}: path must be a non-empty str"
             raise ValueError(msg)
-        if self.on_404 not in _HTTP_ON_404:
-            msg = f"Http on_404 must be one of {sorted(_HTTP_ON_404)}, got {self.on_404!r}"
+        if self.format is not None and self.format not in _FILE_FORMATS:
+            msg = f"{where}: format must be one of {sorted(_FILE_FORMATS)}, got {self.format!r}"
             raise ValueError(msg)
-        _check_positive_int(self.max_pages, "max_pages", f"Http({self.path!r})")
-        object.__setattr__(self, "params", dict(self.params))
+        if not isinstance(self.sep, str) or len(self.sep) != 1 or self.sep in {'"', "\r", "\n"}:
+            msg = f"{where}: sep must be one character, not a quote or a line break, got {self.sep!r}"
+            raise ValueError(msg)
+        try:
+            codecs.lookup(self.encoding)
+        except (LookupError, TypeError) as error:
+            msg = f"{where}: encoding {self.encoding!r} is not one Python knows"
+            raise ValueError(msg) from error
+        if isinstance(self.skip_rows, bool) or not isinstance(self.skip_rows, int) or self.skip_rows < 0:
+            msg = f"{where}: skip_rows must be an int of at least 0, got {self.skip_rows!r}"
+            raise ValueError(msg)
+        if isinstance(self.sheet, bool) or not isinstance(self.sheet, str | int) or (isinstance(self.sheet, int) and self.sheet < 0) or self.sheet == "":
+            msg = f"{where}: sheet must be a sheet's name, or its position from 0, got {self.sheet!r}"
+            raise ValueError(msg)
 
 
-class HttpResponse(Protocol):
-    @property
-    def status_code(self) -> int: ...
-
-    def json(self) -> Any: ...  # noqa: ANN401 -- as `httpx.Response.json`: the row validates what it holds
-
-
-@runtime_checkable
-class HttpClient(Protocol):
-    """An HTTP client bound to a source's base URL, sign-in, timeout and logging."""
-
-    def get(self, url: str, *, params: Mapping[str, str] | None = None) -> HttpResponse: ...
-
-    def post(self, url: str, *, json: object = None, params: Mapping[str, str] | None = None) -> HttpResponse: ...
-
-
-class FetchContext(Protocol):
-    """What a `FetchFn` is called with."""
-
-    @property
-    def binds(self) -> Mapping[str, Bind]:
-        """The run's scope and this dataset's filled needs: one batch of them, when batched."""
-        ...
-
-    @property
-    def http(self) -> HttpClient:
-        """The dataset's source, opened."""
-        ...
-
-
-type FetchFn = Callable[[FetchContext], pa.Table | pd.DataFrame | list[dict[str, object]]]
-type Query = str | Path | Http | FetchFn
-
-
-def is_fetch(query: Query) -> bool:
-    return not isinstance(query, str | Path | Http)
+type Query = str | Path | FileQuery
 
 
 @dataclass(frozen=True)
@@ -238,7 +184,8 @@ class Dataset:
     """Under `drop`, the most of its rows that may be dropped before the load fails, as a fraction."""
     check: Check | None = None
     """Rules across rows, called with `(frame)` or `(frame, as_of_date)`: raises `ValueError` on rows that disagree,
-    or `NotReady` when the data has not landed."""
+    or `NotReady` when the data has not landed; or returns the reasons rows disagree, as a list of `str` (empty: they
+    agree), which fails the load as `InvalidData`."""
     batch_size: int | None = None
     timeout: float | None = None
     max_rows: int | None = None
@@ -336,7 +283,7 @@ class Dataset:
         """This dataset with its needs filled: `SCORES.given(item_ids=positions["item_id"])`."""
         return replace(self, fills={**self.fills, **fills})
 
-    def file(self, path: str | Path) -> Dataset:
+    def file(self, path: str | Path | FileQuery) -> Dataset:
         """The same dataset read from a file, for a what-if or a test."""
         return replace(self, source="file", query=path, providers={}, default_provider=None, pinned=False)
 
@@ -534,16 +481,27 @@ def _duplicate_key_mask(table: pa.Table, key: Sequence[str]) -> pd.Series | None
 
 
 def _run_check(check: Check, data: pd.DataFrame, as_of_date: date | None, *, name: str) -> None:
-    """Call `check` with `(frame)` when it takes one argument, else with `(frame, as_of_date)`."""
+    """Call `check` with `(frame)` when it takes one argument, else with `(frame, as_of_date)`. Reasons it returns
+    raise `InvalidData`; a return that is neither `None` nor a sequence of `str` is a bug in the check, `TypeError`."""
     parameters = inspect.signature(check).parameters.values()
     positional = [p for p in parameters if p.kind in {inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD}]
+    returned: object
     if len(positional) == 1 and not any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in parameters):
-        cast("Callable[[pd.DataFrame], None]", check)(data)
-        return
-    if as_of_date is None:
+        returned = cast("Callable[[pd.DataFrame], object]", check)(data)
+    elif as_of_date is None:
         msg = f"{name}: its check takes as_of_date, and the run's scope gives none"
         raise TypeError(msg)
-    cast("Callable[[pd.DataFrame, date], None]", check)(data, as_of_date)
+    else:
+        returned = cast("Callable[[pd.DataFrame, date], object]", check)(data, as_of_date)
+    if returned is None:
+        return
+    if isinstance(returned, str | bytes) or not isinstance(returned, Sequence) or not all(isinstance(reason, str) for reason in returned):
+        msg = f"{name}: its check returned {type(returned).__name__} {returned!r:.200}; a check returns None, or the reasons rows disagree as a list of str"
+        raise TypeError(msg)
+    reasons = tuple(cast("Sequence[str]", returned))
+    if reasons:
+        msg = f"{name}: its check failed: " + "; ".join(reasons)
+        raise InvalidData(msg, reasons=reasons)
 
 
 def _canonical(value: object, *, dataset: str, bind: str) -> object:
@@ -621,11 +579,8 @@ def _query_label(query: Query) -> str:
             return query.name
         case str():
             return Path(query).name if query.endswith(".sql") else "<inline>"
-        case Http():
-            return f"{query.method} {query.path}"
-        case _:
-            name: object = getattr(query, "__name__", type(query).__name__)
-            return name if isinstance(name, str) else type(query).__name__
+        case FileQuery():
+            return Path(query.path).name
 
 
 def describe(dataset: Dataset) -> dict[str, object]:

@@ -1,5 +1,4 @@
-"""Records, as JSON and fetch functions give them, as one Arrow table: the one builder `fi_core.http`, `fi_core.files`
-and the loader share. `pa.Table.from_pylist` reads only the first record's keys, so a key the first record omits would
+"""Records, as JSON gives them, as one Arrow table: the one builder `fi_core.files` uses. `pa.Table.from_pylist` reads only the first record's keys, so a key the first record omits would
 be dropped; here every key any record has is a column, null where a record omits it."""
 
 from collections.abc import Sequence

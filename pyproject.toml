@@ -1,33 +1,26 @@
 [project]
 name = "fi-core"
-version = "0.3.1"
-description = "Shared data engine and runtime for trellis and job-framework: typed rows, datasets, loading, storage, files and logs"
+version = "0.4.0"
+description = "Shared data engine for trellis and job-framework: typed rows, datasets, loading, SQL drivers, environments, storage, files and logs"
 readme = "README.md"
 authors = [{ name = "Jacob Ragsdale", email = "jacobragsdale@pm.me" }]
 license = "MIT"
 requires-python = ">=3.14"
 dependencies = [
-    "httpx>=0.29.0",
     "numpy>=2.5.4",
     "pandas>=3.1.2",
     "pyarrow>=26.0.1",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.2",
     "python-dotenv>=1.2.1",
-    "truststore>=0.10.0",
     "tzdata>=2025.2; sys_platform == 'win32'",
 ]
-
-[project.scripts]
-ficore = "fi_core.cli:main"
 
 [project.optional-dependencies]
 mssql = ["mssql-python>=1.19.0"]
 oracle = ["oracledb>=26.2.0"]
 excel = ["openpyxl>=3.1.5"]
 testing = ["grimp>=3.19"]
-entra = ["azure-identity>=1.25.0"]
-desktop = ["azure-identity-broker>=1.3.0", "azure-keyvault-secrets>=4.9.0"]
 all = ["fi-core[mssql,oracle,excel,testing]"]
 
 [build-system]
@@ -110,7 +103,7 @@ error-on-warning = true
 
 [tool.importlinter]
 root_package = "fi_core"
-include_external_packages = true  # so a contract can forbid a database driver or an HTTP client
+include_external_packages = true  # so a contract can forbid a database driver
 exclude_type_checking_imports = true
 
 [[tool.importlinter.contracts]]
@@ -128,11 +121,9 @@ source_modules = [
     "fi_core.data.source",
     "fi_core.data.graph",
     "fi_core.data.dataset",
-    "fi_core.data.shadow",
     "fi_core.data.table",
 ]
 forbidden_modules = [
-    "fi_core.http",
     "fi_core.environments",
     "fi_core.data.loader",
     "fi_core.data.layers",
@@ -140,19 +131,10 @@ forbidden_modules = [
     "fi_core.files",
     "fi_core.drivers",
     "fi_core.logs",
-    "fi_core.manifest",
-    "fi_core.status",
     "fi_core.testing",
-    "fi_core.io",
-    "fi_core.auth",
-    "fi_core.cli",
     "mssql_python",
     "oracledb",
-    "httpx",
     "openpyxl",
-    "azure",
-    "msal",
-    "truststore",
     "dotenv",
 ]
 
@@ -162,7 +144,6 @@ type = "forbidden"
 as_packages = false  # the roots themselves, not the I/O modules they contain
 source_modules = ["fi_core", "fi_core.data"]
 forbidden_modules = [
-    "fi_core.http",
     "fi_core.environments",
     "fi_core.data.loader",
     "fi_core.data.layers",
@@ -170,19 +151,10 @@ forbidden_modules = [
     "fi_core.files",
     "fi_core.drivers",
     "fi_core.logs",
-    "fi_core.manifest",
-    "fi_core.status",
     "fi_core.testing",
-    "fi_core.io",
-    "fi_core.auth",
-    "fi_core.cli",
     "mssql_python",
     "oracledb",
-    "httpx",
     "openpyxl",
-    "azure",
-    "msal",
-    "truststore",
     "dotenv",
 ]
 

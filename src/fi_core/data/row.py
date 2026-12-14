@@ -910,6 +910,11 @@ def _convert(values: pa.Array, column: Column, naive: Naive) -> pa.Array:  # noq
             if _arrow.any_true(bad := _arrow.and_(_arrow.is_valid(values), _arrow.invert(_arrow.is_in(values, pa.array([0, 1], kind))))):
                 raise _MaskedInvalid(bad, lambda v: f"{v!r} is not a boolean: only 0 and 1 are")
             return _cast(values, target)
+        case "bool" if decimal_ and kind.scale == 0:
+            # Oracle NUMBER(1) arrives from oracledb Arrow fetches as decimal128(1, 0).
+            if _arrow.any_true(bad := _arrow.and_(_arrow.is_valid(values), _arrow.invert(_arrow.is_in(values, pa.array([Decimal(0), Decimal(1)], kind))))):
+                raise _MaskedInvalid(bad, lambda v: f"{v!r} is not a boolean: only 0 and 1 are")
+            return _cast(_cast(values, pa.int64()), target)
         case "date" if pa.types.is_date(kind) or text:
             return _cast(values, target)
         case "date" if pa.types.is_timestamp(kind) and kind.tz is None:

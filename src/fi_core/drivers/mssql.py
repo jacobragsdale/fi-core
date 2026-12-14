@@ -10,14 +10,16 @@ login waits at most `LOGIN_TIMEOUT_S`, and every statement `timeout_s`.
 
 **Reads** connect with autocommit on, so a fetch begins no transaction it does not ask for, and arrive as Arrow, typed
 by the driver, with lower-case names. Char data is fetched as UTF-8 where that is exact (`fetches_char_as_utf8`).
-`read_only()` sets its isolation level and then begins explicitly, and ends with `IF @@TRANCOUNT > 0 ROLLBACK
-TRANSACTION`: with autocommit off, the driver's implicit transaction would begin at the `SET` itself, under the default
-level, and SQL Server refuses to switch a begun transaction to snapshot. A failed rollback, as on a connection a
-timeout killed, is logged and never hides the error that ended the block. A failure worth retrying (a connection that
+`read_only()` under `isolation = "snapshot"` sets that level and then begins explicitly, and ends with `IF @@TRANCOUNT
+> 0 ROLLBACK TRANSACTION`: with autocommit off, the driver's implicit transaction would begin at the `SET` itself, under
+the default level, and SQL Server refuses to switch a begun transaction to snapshot. A failed rollback, as on a
+connection a timeout killed, is logged and never hides the error that ended the block. Under `read_committed` or `none`
+each statement sees its own moment however it is run, so `read_only()` holds no connection: its fetches each open one,
+and run at once rather than taking turns on one. A failure worth retrying (a connection that
 failed or dropped, a timeout, a deadlock) raises `Transient`; the loader retries it, never this module.
 
 Azure Synapse: its serverless SQL pool has no transactions to read in, so `isolation = "none"` sets, begins and rolls
-back nothing; its dedicated pool has no snapshot isolation and no `OPENJSON`, and takes `read_committed` or `none`
+back nothing, as `read_committed` does; its dedicated pool has no snapshot isolation and no `OPENJSON`, and takes `read_committed` or `none`
 with no tuple binds.
 
 **Writes** (`writing()`) connect with autocommit off and commit only on `commit()`; they are never retried. Each
@@ -50,7 +52,7 @@ import pyarrow as pa
 from pydantic import ConfigDict, ModelWrapValidatorHandler, PrivateAttr, SecretStr, model_validator
 
 from fi_core._vars import substitute
-from fi_core.data.dataset import Http
+from fi_core.data.dataset import FileQuery
 from fi_core.data.row import Kind, Row, columns, conform
 from fi_core.data.source import Bind, SourceConfig, TooManyRowsError, Transient
 from fi_core.data.table import DestColumn, TableSpec, Within, quoted
@@ -64,7 +66,6 @@ log = logging.getLogger(__name__)
 LOGIN_TIMEOUT_S = 30
 """The longest a login waits, however long its statements may take."""
 _LOGIN_KEYS = _login.LOGIN_KEYS | {"connection_string"}
-_LEVELS = {"snapshot": "SNAPSHOT", "read_committed": "READ COMMITTED"}
 _END_READ_ONLY = "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION"
 _STAGE = "#job_stage"
 _MATCH = "#job_match"
@@ -136,6 +137,9 @@ class Cursor(Protocol):
 
 class Connection(Protocol):
     """What this module asks of an mssql-python connection."""
+
+    timeout: int
+    """Seconds each statement may run; 0: no limit."""
 
     def cursor(self) -> Cursor: ...
     def commit(self) -> None: ...
@@ -227,7 +231,7 @@ class MssqlDatabase:
     environ: Mapping[str, str] | None = None
     """Where a write login's `${VAR}`s are looked up as a write begins; None: `os.environ`."""
 
-    def fetch(self, query: str | Http, binds: Mapping[str, Bind], /) -> pa.Table:
+    def fetch(self, query: str | FileQuery, binds: Mapping[str, Bind], /) -> pa.Table:
         sql = _sql.statement(query)
         values = _sql.bound(sql, binds, "mssql", what=_sql.label(query))
         with closing(self._open(self.config, access="read")) as connection:
@@ -239,15 +243,18 @@ class MssqlDatabase:
         return replace(self, config=self.config.model_copy(update=limits)) if limits else self
 
     @contextmanager
-    def read_only(self) -> Generator[MssqlTransaction]:
+    def read_only(self) -> Generator[MssqlDatabase | MssqlTransaction]:
+        """Under `snapshot`, one connection's transaction, which every fetch in the block reads at one moment; under
+        `read_committed` or `none`, this database, whose fetches open connections of their own and run at once, since
+        a transaction at those levels holds no moment for them to share."""
+        if self.config.isolation != "snapshot":
+            yield self
+            return
         with closing(self._open(self.config, access="read")) as connection:
             transaction = MssqlTransaction(connection, self.config.max_rows)
-            if self.config.isolation == "none":  # Synapse's serverless pool: no transaction to begin or end
-                yield transaction
-                return
             try:
                 with closing(connection.cursor()) as cursor:
-                    cursor.execute(f"SET TRANSACTION ISOLATION LEVEL {_LEVELS[self.config.isolation]}")
+                    cursor.execute("SET TRANSACTION ISOLATION LEVEL SNAPSHOT")
                     cursor.execute("BEGIN TRANSACTION")
             except Exception as error:
                 if transient(error):
@@ -300,23 +307,33 @@ class MssqlTransaction:
     connection: Connection
     max_rows: int
     turn: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    timeout_s: float | None = None
+    """A dataset's own deadline on each statement; None: the connection's, the database's."""
 
-    def fetch(self, query: str | Http, binds: Mapping[str, Bind], /) -> pa.Table:
+    def fetch(self, query: str | FileQuery, binds: Mapping[str, Bind], /) -> pa.Table:
         sql = _sql.statement(query)
         values = _sql.bound(sql, binds, "mssql", what=_sql.label(query))
         with self.turn:
-            return _fetch(self.connection, sql, values, query=query, max_rows=self.max_rows)
+            if self.timeout_s is None:
+                return _fetch(self.connection, sql, values, query=query, max_rows=self.max_rows)
+            previous = self.connection.timeout
+            self.connection.timeout = _seconds(self.timeout_s)
+            try:
+                return _fetch(self.connection, sql, values, query=query, max_rows=self.max_rows)
+            finally:
+                self.connection.timeout = previous
 
     def limited(self, *, timeout_s: float | None, max_rows: int | None) -> MssqlTransaction:
-        """This transaction with a dataset's own `max_rows`; its connection keeps the database's timeout."""
-        del timeout_s
-        return replace(self, max_rows=max_rows) if max_rows is not None else self
+        """This transaction with a dataset's own limits: `max_rows`, and `timeout_s` on each of its statements, the
+        connection's own restored after each, since the transaction's other fetches share it."""
+        limits = {name: value for name, value in (("timeout_s", timeout_s), ("max_rows", max_rows)) if value is not None}
+        return replace(self, **limits) if limits else self
 
     def read_only(self) -> nullcontext[MssqlTransaction]:
         return nullcontext(self)  # already in one
 
 
-def _fetch(connection: Connection, sql: str, binds: Mapping[str, object], *, query: str | Http, max_rows: int) -> pa.Table:
+def _fetch(connection: Connection, sql: str, binds: Mapping[str, object], *, query: str | FileQuery, max_rows: int) -> pa.Table:
     """A query's rows as Arrow, lower-cased, raising `Transient` for a failure a retry may get past."""
     start = time.perf_counter()
     try:
@@ -498,7 +515,8 @@ class MssqlTable:
             with closing(self.connection.cursor()) as cursor:
                 cursor.execute(f"SELECT COUNT_BIG(*) FROM {stage}")
                 counted = cursor.fetchone()
-            _sql.check_count(f"staging for {self.name}", len(rows), int(str(counted[0])) if isinstance(counted, Sequence) else 0)
+            staged = int(str(next(iter(counted), 0))) if isinstance(counted, Iterable) else 0
+            _sql.check_count(f"staging for {self.name}", len(rows), staged)
         except BaseException:
             _sql.quietly(f"drop temporary table {stage}", lambda: _execute(self.connection, f"DROP TABLE {stage}"), table=self.name)
             raise
@@ -538,6 +556,8 @@ def _column(row: Sequence[object]) -> DestColumn:
     )
 
 
+_LAST_BMP = "\uffff"
+"""The last character UTF-16 holds in one unit."""
 INLINE_UNITS = 4_000
 """The longest string, in UTF-16 units, that binds as `nvarchar(n)`. A longer one binds only as `nvarchar(max)`, whose
 value mssql-python streams: an `executemany` holding one runs each row by itself, and counts only the last."""
@@ -559,8 +579,8 @@ def send(cursor: Cursor, kinds: Sequence[Kind], statement: str, rows: Sequence[t
     statements counted: each run of rows whose strings all bind as `nvarchar(n)` as one `executemany`, and each row
     holding a string longer than `INLINE_UNITS` as a statement of its own."""
     texts = [index for index, kind in enumerate(kinds) if kind in _TEXT]
-    bound = [_as_bound(row, kinds) for row in rows]
-    units = [[_utf16_units(row[index]) for index in texts] for row in bound]
+    bound = [_as_bound(row, kinds) for row in rows] if "decimal" in kinds else rows
+    units = [[_utf16_units(row[index]) for index in texts] for row in bound] if texts else [[]] * len(bound)
     written = 0
     for start, end, alone in _runs([any(found > INLINE_UNITS for found in lengths) for lengths in units]):
         if alone:
@@ -586,7 +606,9 @@ def _utf16_units(value: object) -> int:
     takes two. Zero for anything else, a null among them."""
     if not isinstance(value, str):
         return 0
-    return len(value) + sum(1 for char in value if ord(char) > 0xFFFF)  # noqa: PLR2004 -- the last character in one unit
+    if value.isascii() or max(value) <= _LAST_BMP:  # C speed: one unit a character, the common case
+        return len(value)
+    return len(value.encode("utf-16-le", "surrogatepass")) // 2  # a lone surrogate is one unit, as SQL Server counts it
 
 
 def _runs(long: Sequence[bool]) -> Iterator[tuple[int, int, bool]]:

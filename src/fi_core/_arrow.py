@@ -119,8 +119,18 @@ def matches(values: Values, pattern: str) -> Values:
     return _values("match_substring_regex", values, pattern=pattern)
 
 
-def if_else(mask: Values, left: Values, right: Values) -> Values:
+def if_else(mask: Values, left: Values | pa.Scalar, right: Values | pa.Scalar) -> Values:
     return _values("if_else", mask, left, right)
+
+
+def replace_substring(values: Values, pattern: str, replacement: str) -> Values:
+    """Every occurrence of the literal `pattern` replaced."""
+    return _values("replace_substring", values, pattern=pattern, replacement=replacement)
+
+
+def join_element_wise(*values: Values | pa.Scalar, separator: str) -> Values:
+    """Each row's `large_string`s joined by `separator`; a null among them makes the row null."""
+    return _values("binary_join_element_wise", *values, pa.scalar(separator, pa.large_string()))
 
 
 def any_true(mask: Values) -> bool:

@@ -18,7 +18,7 @@ from fi_core.data import MaxLength, Precision, Row, Zone, check_values, conform
 from fi_core.data.source import Source, Transient
 from fi_core.data.table import DestColumn, Destination, TableSpec, Within
 from fi_core.drivers import _sql
-from fi_core.drivers.oracle import VARCHAR2_BYTES, OracleClient, OracleConfig, OracleDatabase, OracleTable, OracleWriter, binds_named, connect_to, open_database, transient
+from fi_core.drivers.oracle import VARCHAR2_BYTES, OracleClient, OracleConfig, OracleDatabase, OracleTable, OracleTransaction, OracleWriter, binds_named, connect_to, open_database, transient
 from fi_core.errors import InvalidData, RunError
 
 # The fake
@@ -60,6 +60,8 @@ class Server:
     sizes: list[tuple[object, ...]] = field(default_factory=list)
     batches: list[list[tuple[object, ...]]] = field(default_factory=list)
     connects: list[OracleConfig] = field(default_factory=list)
+    call_timeouts: list[int] = field(default_factory=list)
+    """The connection's call timeout as each query ran."""
     committed: bool = False
     rolled_back: bool = False
     closed: int = 0
@@ -134,6 +136,7 @@ class Connection:
     def fetch_df_batches(self, statement: str, parameters: list[object] | dict[str, object] | None = None, size: int | None = None, *, fetch_decimals: bool | None = None) -> Iterator[pa.Table]:
         assert (size, fetch_decimals) == (10_000, True)
         self.server.log.append((statement, parameters))
+        self.server.call_timeouts.append(self.call_timeout)
         self.server._fail(statement)  # noqa: SLF001 -- the fake's own
         yield from self.server.frames.pop(0)
 
@@ -346,18 +349,34 @@ def test_ora_01466_says_to_run_again_or_read_committed() -> None:
     assert any('isolation = "read_committed"' in note for note in raised.value.__notes__)
 
 
-@pytest.mark.parametrize("isolation", ["read_only", "read_committed"])
-def test_a_read_only_transaction_shares_one_connection_and_rolls_back(isolation: str) -> None:
-    server = Server(frames=[[pa.table({"N": [1]})], [pa.table({"N": [2]})]])
+def test_a_read_only_transaction_shares_one_connection_and_rolls_back() -> None:
+    server = Server(frames=[[pa.table({"N": [1]})], [pa.table({"N": [2]})], [pa.table({"N": [3]})]])
 
-    with database(server, isolation=isolation).read_only() as transaction, transaction.read_only() as same:
+    with database(server, isolation="read_only").read_only() as transaction, transaction.read_only() as same:
         transaction.fetch("SELECT 1 FROM dual", {})
-        same.limited(timeout_s=None, max_rows=5).fetch("SELECT 2 FROM dual", {})
+        same.limited(timeout_s=0.25, max_rows=5).fetch("SELECT 2 FROM dual", {})
+        transaction.fetch("SELECT 3 FROM dual", {})
 
-    begun = ["SET TRANSACTION READ ONLY"] if isolation == "read_only" else []
-    assert server.statements() == [*begun, "SELECT 1 FROM dual", "SELECT 2 FROM dual"]
+    assert isinstance(transaction, OracleTransaction)
+    assert server.statements() == ["SET TRANSACTION READ ONLY", "SELECT 1 FROM dual", "SELECT 2 FROM dual", "SELECT 3 FROM dual"]
+    # a dataset's own deadline holds for its round trips alone: the shared connection's is restored after them
+    assert server.call_timeouts == [0, 250, 0]
     assert server.rolled_back
     assert len(server.connects) == 1
+
+
+def test_a_read_committed_read_holds_no_connection_and_begins_no_transaction() -> None:
+    server = Server(frames=[[pa.table({"N": [1]})], [pa.table({"N": [2]})]])
+    source = database(server, isolation="read_committed")
+
+    with source.read_only() as reads:
+        assert reads is source  # its fetches open their own connections, and run at once
+        reads.fetch("SELECT 1 FROM dual", {})
+        reads.limited(timeout_s=None, max_rows=5).fetch("SELECT 2 FROM dual", {})
+
+    assert server.statements() == ["SELECT 1 FROM dual", "SELECT 2 FROM dual"]
+    assert not server.rolled_back
+    assert len(server.connects) == 2
 
 
 def test_a_rollback_on_a_dead_connection_never_hides_the_querys_error(caplog: pytest.LogCaptureFixture) -> None:

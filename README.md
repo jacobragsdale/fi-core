@@ -1,9 +1,9 @@
 # fi-core
 
-The shared core of the Contoso fixed-income frameworks: typed rows over Arrow, datasets and their loader, sources,
-storage, files, a write protocol, logging, and what a scheduler reads: exit codes, the termination log and the
-deployment manifest. A framework (jobs, models) builds on it; fi-core
-holds no job or model logic of its own.
+The shared core of the Contoso fixed-income frameworks: typed rows over Arrow, datasets and their loader, SQL Server
+and Oracle sources, the environments file, storage, files, a write protocol, logging and exit codes. A framework
+(jobs, models) builds on it; fi-core holds no job or model logic, and no scheduler, notification or report engine,
+of its own.
 
 ## Install
 
@@ -11,7 +11,7 @@ holds no job or model logic of its own.
 uv add fi-core                 # core
 uv add "fi-core[mssql]"        # mssql-python driver
 uv add "fi-core[oracle]"       # python-oracledb driver
-uv add "fi-core[excel]"        # .xlsx writing
+uv add "fi-core[excel]"        # .xlsx reading
 uv add "fi-core[testing]"      # check_imports (grimp)
 ```
 
@@ -54,18 +54,16 @@ selects zero rows, including when a different column controls batching. Patches 
 
 | Module | What it holds | I/O |
 | --- | --- | --- |
-| `fi_core.data` | `Row`, `conform`, `frame`, `Dataset`, `Provider`, `Source`, the `Table`/`Writer`/`Destination` protocol, shadow (`atol`/`rtol`) | no |
+| `fi_core.data` | `Row`, `conform`, `frame`, `Dataset`, `Provider`, `FileQuery`, `Source`, the `Table`/`Writer`/`Destination` protocol | no |
 | `fi_core.diff` | `diff_frames` (`atol`/`rtol`), `FrameDiff` | no |
 | `fi_core.params` | `apply_overrides`, `parse_override_value` (dotted paths, `Decimal`, string preservation) | no |
+| `fi_core.errors`, `fi_core.meta` | failures and `ExitCode`; a minimal `Meta` (`owner`, `description`), `Owner`, `SnapshotMode`, run labels | no |
 | `fi_core.data.loader` | `Loader` (`load`, `load_arrow`), `load_all`, `Policy`, `Cache`: one retry loop, batching, read-only transactions | yes |
 | `fi_core.data.layers` | `FolderLayer`, `SnapshotLayer`, `Patches` | yes |
-| `fi_core.storage` | `Root`: local or ADLS paths, atomic writes, `held` locks | yes |
+| `fi_core.drivers` | `mssql` and `oracle` databases: sources and destinations; secure MSSQL logins | yes |
+| `fi_core.storage` | `Root`: local or ADLS paths, atomic writes | yes |
 | `fi_core.files` | `FileSource`, `write_file`, `ParquetTable` | yes |
-| `fi_core.errors`, `fi_core.meta` | failures and `ExitCode`; `Meta` (owner, SLA, runbook, schedules, `schedule_timezone`), run labels, and assets (`Asset.table`/`output`/`file`/`http`) | no |
-| `fi_core.environments` | the environments file, `load_env_file`, opening sources/destinations, `variables`, `preflight` | yes |
-| `fi_core.io`, `fi_core.auth`, `fi_core.cli` | notebook/script `Session` (`load`, `load_arrow`, `load_many`, `compare`, `explain`), Entra/desktop auth, `ficore` CLI | yes |
-| `fi_core.manifest` | `manifest.json`: `JobManifest`, `Manifest`, `scheduled`, `used_sources` | yes |
-| `fi_core.status` | the termination log: `Status`, `Tracker` | yes |
+| `fi_core.environments` | the environments file, `load_env_file`, `repo_root`, opening sources, loaders and destinations | yes |
 | `fi_core.logs`, `fi_core.testing` | logging, `check_imports`, `audit_no_io` | yes |
 
 Pure modules never import I/O modules or drivers: `uv run lint-imports` enforces it.

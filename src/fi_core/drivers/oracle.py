@@ -15,7 +15,8 @@ beyond 2^53, which a float holds only roughly, fails rather than lose its digits
 UTF-8, as a JSON array of a thousand ids makes, binds as a CLOB, which `JSON_TABLE` reads: a `VARCHAR2` bind longer
 than that fails with ORA-01460 where `MAX_STRING_SIZE` is `STANDARD`. `read_only()` runs `SET TRANSACTION READ ONLY`
 (under `isolation = "read_only"`), so every query in it sees the database as the transaction began, and rolls back at
-its end; a failed rollback is logged and never hides the error that ended the block. A read-only transaction that a
+its end; a failed rollback is logged and never hides the error that ended the block. Under `read_committed` each query
+sees its own moment however it is run, so `read_only()` holds no connection: its fetches each open one, and run at once. A read-only transaction that a
 table's TRUNCATE, or other DDL, just preceded fails with ORA-01466: run again, or set `isolation = "read_committed"`.
 A failure worth retrying (a connection that failed or dropped, a call timeout, a deadlock) raises `Transient`; the
 loader retries it, never this module.
@@ -44,7 +45,7 @@ from pydantic import ConfigDict, SecretStr, field_validator
 
 from fi_core import _arrow
 from fi_core._vars import substitute
-from fi_core.data.dataset import Http
+from fi_core.data.dataset import FileQuery
 from fi_core.data.row import Column, Row, columns, conform
 from fi_core.data.source import Bind, SourceConfig, TooManyRowsError, Transient
 from fi_core.data.table import DestColumn, TableSpec, Within, quoted
@@ -202,8 +203,13 @@ def connect_to(config: OracleConfig, /, *, log_in: Callable[[OracleConfig], Conn
         msg = f"Oracle at {config.dsn} accepted a connection but did not log in within {deadline:g}s: the listener or the database is hung"
         raise TimeoutError(msg)
     connection = connected.result()
-    connection.call_timeout = max(1, math.ceil(config.timeout_s * 1000))  # milliseconds, per round trip (0 disables timeout)
+    connection.call_timeout = _milliseconds(config.timeout_s)
     return connection
+
+
+def _milliseconds(timeout_s: float) -> int:
+    """A deadline as `call_timeout` takes it: milliseconds per round trip, at least 1, since 0 disables it."""
+    return max(1, math.ceil(timeout_s * 1000))
 
 
 def _resolve[T](future: Future[T], call: Callable[[], T]) -> None:
@@ -275,7 +281,7 @@ class OracleDatabase:
     environ: Mapping[str, str] | None = None
     """Where a write login's `${VAR}`s are looked up as a write begins; None: `os.environ`."""
 
-    def fetch(self, query: str | Http, binds: Mapping[str, Bind], /) -> pa.Table:
+    def fetch(self, query: str | FileQuery, binds: Mapping[str, Bind], /) -> pa.Table:
         sql = _sql.statement(query)
         values = _sql.bound(sql, binds, "oracle", what=_sql.label(query))
         with closing(self._open(self.config, access="read")) as connection:
@@ -287,17 +293,21 @@ class OracleDatabase:
         return replace(self, config=self.config.model_copy(update=limits)) if limits else self
 
     @contextmanager
-    def read_only(self) -> Generator[OracleTransaction]:
+    def read_only(self) -> Generator[OracleDatabase | OracleTransaction]:
+        """Under `read_only`, one connection's read-only transaction, which every fetch in the block reads at one
+        moment; under `read_committed`, this database, whose fetches open connections of their own and run at once."""
+        if self.config.isolation != "read_only":
+            yield self
+            return
         with closing(self._open(self.config, access="read")) as connection:
-            if self.config.isolation == "read_only":
-                try:
-                    with closing(connection.cursor()) as cursor:
-                        cursor.execute("SET TRANSACTION READ ONLY")
-                except Exception as error:
-                    if transient(error):
-                        msg = f"starting read-only transaction on Oracle at {self.config.dsn} failed: {error}"
-                        raise Transient(msg) from error
-                    raise
+            try:
+                with closing(connection.cursor()) as cursor:
+                    cursor.execute("SET TRANSACTION READ ONLY")
+            except Exception as error:
+                if transient(error):
+                    msg = f"starting read-only transaction on Oracle at {self.config.dsn} failed: {error}"
+                    raise Transient(msg) from error
+                raise
             try:
                 yield OracleTransaction(connection, self.config.max_rows)
             finally:
@@ -337,23 +347,33 @@ class OracleTransaction:
     connection: Connection
     max_rows: int
     turn: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    timeout_s: float | None = None
+    """A dataset's own deadline on each round trip; None: the connection's, the database's."""
 
-    def fetch(self, query: str | Http, binds: Mapping[str, Bind], /) -> pa.Table:
+    def fetch(self, query: str | FileQuery, binds: Mapping[str, Bind], /) -> pa.Table:
         sql = _sql.statement(query)
         values = _sql.bound(sql, binds, "oracle", what=_sql.label(query))
         with self.turn:
-            return _fetch(self.connection, sql, values, query=query, max_rows=self.max_rows)
+            if self.timeout_s is None:
+                return _fetch(self.connection, sql, values, query=query, max_rows=self.max_rows)
+            previous = self.connection.call_timeout
+            self.connection.call_timeout = _milliseconds(self.timeout_s)
+            try:
+                return _fetch(self.connection, sql, values, query=query, max_rows=self.max_rows)
+            finally:
+                self.connection.call_timeout = previous
 
     def limited(self, *, timeout_s: float | None, max_rows: int | None) -> OracleTransaction:
-        """This transaction with a dataset's own `max_rows`; its connection keeps the database's timeout."""
-        del timeout_s
-        return replace(self, max_rows=max_rows) if max_rows is not None else self
+        """This transaction with a dataset's own limits: `max_rows`, and `timeout_s` on each of its round trips, the
+        connection's own restored after each, since the transaction's other fetches share it."""
+        limits = {name: value for name, value in (("timeout_s", timeout_s), ("max_rows", max_rows)) if value is not None}
+        return replace(self, **limits) if limits else self
 
     def read_only(self) -> nullcontext[OracleTransaction]:
         return nullcontext(self)  # already in one
 
 
-def _fetch(connection: Connection, sql: str, binds: Mapping[str, object], *, query: str | Http, max_rows: int) -> pa.Table:
+def _fetch(connection: Connection, sql: str, binds: Mapping[str, object], *, query: str | FileQuery, max_rows: int) -> pa.Table:
     """A query's rows as Arrow, lower-cased, raising `Transient` for a failure a retry may get past."""
     start = time.perf_counter()
     created_lobs: list[object] = []

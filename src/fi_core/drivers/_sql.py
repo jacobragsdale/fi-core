@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 import pyarrow as pa
 
 from fi_core import _arrow
-from fi_core.data.dataset import Http
+from fi_core.data.dataset import FileQuery
 from fi_core.data.row import Column, Kind, Row, columns
 from fi_core.data.source import Bind
 from fi_core.errors import RunError
@@ -53,9 +53,9 @@ def binds_named(sql: str, dialect: SqlDialect) -> set[str]:
     return set(_BIND[dialect].findall(_NOT_SQL.sub(" ", sql)))
 
 
-def statement(query: str | Http) -> str:
+def statement(query: str | FileQuery) -> str:
     """A query's SQL: a `str` ending in `.sql` is a file, by path; any other `str` is the SQL itself."""
-    if isinstance(query, Http):
+    if isinstance(query, FileQuery):
         msg = f"a SQL source reads SQL, not {query!r}"
         raise TypeError(msg)
     return _read_sql(query) if query.endswith(".sql") else query
@@ -73,7 +73,7 @@ def _read_sql_cached(path: Path, mtime_ns: int, size: int) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def label(query: str | Http) -> str:
+def label(query: str | FileQuery) -> str:
     """A query as errors and logs name it: its file, or its SQL on one line, cut short."""
     text = " ".join(str(query).split())
     return text if len(text) <= 120 else f"{text[:117]}..."  # noqa: PLR2004 -- a line's worth

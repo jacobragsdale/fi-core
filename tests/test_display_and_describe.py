@@ -3,12 +3,10 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Literal
 
-import pandas as pd
 import pytest
 from pydantic import Field
 
-from fi_core.data import Agg, Dataset, Format, MaxLength, Precision, Provider, Row, RowError, ShadowRoute, Zone, arrow_schema, columns, describe, schema_with_key, sql_binds
-from fi_core.data.shadow import reconcile
+from fi_core.data import Agg, Dataset, Format, MaxLength, Precision, Provider, Row, RowError, Zone, arrow_schema, columns, describe, schema_with_key, sql_binds
 
 
 class Holding(Row):
@@ -162,7 +160,7 @@ def test_cache_key_ignores_prose_and_display_markers_and_tracks_structural_setti
     assert Dataset("p", ProseNamedA, source="db", query="q").cache_key(None, binds) != Dataset("p", ProseNamedB, source="db", query="q").cache_key(None, binds)
 
 
-def test_describe_repr_markdown_sql_binds_and_shadow_summary() -> None:
+def test_describe_repr_markdown_and_sql_binds() -> None:
     class MarkdownRow(Row):
         cusip: Annotated[str, MaxLength(9)]
         """Pipe | and\nnewline in description."""
@@ -183,10 +181,3 @@ def test_describe_repr_markdown_sql_binds_and_shadow_summary() -> None:
 
     sql = "-- %(ignored)s\nSELECT ':also_ignored' FROM t WHERE d = %(as_of_date)s AND id IN (:ids) /* :nope */"
     assert sql_binds(sql) == {"as_of_date", "ids"}
-
-    left = pd.DataFrame({"cusip": ["A", "B"], "mv": [10.0, 20.0]})
-    right = pd.DataFrame({"cusip": ["A", "C"], "mv": [11.0, 30.0]})
-    report = reconcile(left, right, dataset="holdings", route=ShadowRoute("legacy", "v2"), key=("cusip",), as_of_date=date(2026, 12, 10))
-    summary = report.summary()
-    assert "holdings (legacy vs v2)" in summary
-    assert "1 value diffs" in summary
